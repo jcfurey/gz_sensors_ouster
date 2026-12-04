@@ -10,8 +10,7 @@
 
 #include "imu_sampler.hpp"
 
-#include <ouster/packet.h>
-#include <ouster/types.h>
+#include "ouster_sim_core/detail/sdk_compat.hpp"
 
 #include <gtest/gtest.h>
 

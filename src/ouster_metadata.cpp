@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <ouster/types.h>
+#include "ouster_sim_core/detail/sdk_compat.hpp"
 
 namespace gz_gpu_ouster_lidar {
 

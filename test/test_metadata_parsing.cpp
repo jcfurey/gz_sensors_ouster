@@ -7,9 +7,7 @@
 #include <sstream>
 #include <string>
 
-#include <ouster/metadata.h>
-#include <ouster/impl/packet_writer.h>
-#include <ouster/types.h>
+#include "ouster_sim_core/detail/sdk_compat.hpp"
 
 #ifndef TEST_METADATA_DIR
 #error "TEST_METADATA_DIR must be defined at compile time"
@@ -51,7 +49,7 @@ TEST_P(MetadataParsingTest, PacketWriterCreation)
 
     ouster::sdk::core::SensorInfo info(json);
     ouster::sdk::core::PacketFormat pf(info);
-    ouster::sdk::core::impl::PacketWriter pw(pf);
+    ouster_sim_core::detail::PacketWriter pw(pf);
 
     EXPECT_GT(pw.pixels_per_column, 0);
     EXPECT_GT(pw.columns_per_packet, 0);
@@ -119,7 +117,7 @@ TEST_P(MetadataParsingTest, PixelsPerColumnMatchesBeamCount)
 
     ouster::sdk::core::SensorInfo info(json);
     ouster::sdk::core::PacketFormat pf(info);
-    ouster::sdk::core::impl::PacketWriter pw(pf);
+    ouster_sim_core::detail::PacketWriter pw(pf);
 
     EXPECT_EQ(static_cast<size_t>(pw.pixels_per_column),
               info.beam_altitude_angles.size())

@@ -7,7 +7,7 @@
 #include "conformance_v1.hpp"
 
 #include <gtest/gtest.h>
-#include <ouster/types.h>
+#include "ouster_sim_core/detail/sdk_compat.hpp"
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
