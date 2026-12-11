@@ -361,15 +361,23 @@ the time its pose is interpolated at, so relative (T/W apart) and absolute
 timestamps both match the geometry, for IMU- and TF-based de-skew alike.
 Moving objects (other agents, a robot's own links) are swept as well: the
 scene mirror captures the visuals of non-static models at the middle of each
-of N column groups (`<object_motion_samples>`, default 16) and the CPU
-backend casts each group against its own capture, so every column sees a
+of N column groups (`<object_motion_samples>`, default 16) and the
+raycaster uses each group’s own capture, so every column sees a
 moving object as it was within T/(2N) of the column's timestamp, plus the
 physics step a capture waits for (3 ms + 1 ms at 10 Hz and a 1 kHz step).
 Without `<motion_distortion>` the model carrying the sensor stays at the
 scan trigger with the sensor pose, so it never moves relative to the sensor.
-Motion within a group is not interpolated, and GPU backends cast every
-column against the middle capture. Panels mode renders one snapshot and
-cannot apply either.
+The CPU and CUDA kernels select transforms per group. Backends without
+grouped kernels use the CPU reference for these casts. A swept bounding box
+covers all sampled positions. Motion within a group is piecewise constant.
+Panels mode renders one snapshot.
+
+For the Chrono bridge, rigid links and the sensor share a chassis frame at
+each group sample. Their relative pose stays fixed under rigid vehicle
+motion. Terrain uses the world pose at each column. The opaque two-scene API
+selects the nearest valid hit and that hit’s reflectivity and near-IR value
+before applying sensor noise. It excludes transmission, material response
+tables and participating media. Use the full scene for those effects.
 
 ### 10. Beam geometry — XYZ-LUT conventions
 
@@ -382,6 +390,13 @@ Grounded directly in the vendor implementation rather than papers: the Ouster
 SDK XYZ LUT (`ouster_client` `xyzlut.cpp`) and destagger
 (`lidar_scan_impl.h`), and the Ouster sensor documentation coordinate-frame
 sections. Verified in-tree by `test_raycast.BeamOriginParallaxMatchesXyzLut`.
+
+The raycaster accepts limits in reported range, including the beam-origin
+offset. Traversal subtracts that offset from both limits and clamps the
+near bound to zero. A hit exactly at the minimum is eligible. Surfaces
+entirely inside the blind zone are clipped and can expose farther objects.
+This is a geometric clipping convention. Near-field optical saturation
+and occlusion by unmeasurable surfaces remain unmodeled.
 
 ### 11. Participating media — smoke, dust and fog (raycast mode)
 

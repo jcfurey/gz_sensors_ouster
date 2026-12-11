@@ -50,6 +50,20 @@ struct SceneView {
     int n_response_bytes = 0;
 };
 
+/// One non-owning opaque layer of a sweep. Poses and instance transforms
+/// must use the same coordinates within a layer. Different layers may use
+/// different frames. Pointed-to storage is borrowed until the call returns.
+struct ScanLayer {
+    SceneView scene;
+    uint64_t version;
+    const InstanceXform * xforms;
+    int sets;
+    const float * sensor_r;       ///< row-major 3x3 rotation
+    const float * sensor_t;       ///< three-vector translation
+    const float * col_r = nullptr;  ///< optional W rotations
+    const float * col_t = nullptr;  ///< optional W translations
+};
+
 /// Top-level acceleration structure: a BVH over the instances' per-scan world
 /// AABBs. Without it every ray tests every instance (O(n_instances) AABB
 /// tests per ray — at 64x1024 beams that is 65 k x n_instances per scan), so
@@ -173,7 +187,7 @@ void castScan(const SceneView & scene,
 
 /// Transform set that castScanGrouped casts column m of W with, out of
 /// `sets`: consecutive groups of about W / sets columns share a set.
-inline int columnSet(int m, int W, int sets)
+GZ_OUSTER_HD inline int columnSet(int m, int W, int sets)
 {
     return static_cast<int>(static_cast<int64_t>(m) * sets / W);
 }

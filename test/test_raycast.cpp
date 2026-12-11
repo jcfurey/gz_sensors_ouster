@@ -597,6 +597,111 @@ TEST(Raycast, ResponseMapOverridesScalarLidarAndNearIrMaterial)
     EXPECT_NEAR(nir[0], 64.0f / 255.0f, 1e-5f);
 }
 
+TEST(Raycast, MinimumReportedRangeIncludesBeamOrigin)
+{
+    for (auto backend : {"cpu", "cuda"}) {
+        testutil::BackendEnvGuard env(backend);
+        RayProcessor processor(123u);
+        if (std::strcmp(processor.backendName(), backend) != 0) continue;
+        rc::Scene scene;
+        const float thin[] = {.002f, 2.f, 2.f};
+        const int panel = scene.addInstance(rc::GeomType::kBox, thin, .75f);
+        const int wall = scene.addInstance(rc::GeomType::kBox, thin, .25f);
+        const float angle[] = {0.f};
+        for (float origin : {0.f, .027116f}) {
+            auto sp = scanParams(1, 1, origin);
+            sp.near_clip = .5f;
+            for (float distance : {.48f, .5f, .51f}) {
+                const rc::InstanceXform transforms[] = {
+                    xformAt(scene, panel, distance + thin[0], 0, 0),
+                    xformAt(scene, wall, 3.f + thin[0], 0, 0)};
+                float range, retro;
+                processor.castScan(scene.view(), 1, transforms, angle, angle,
+                    kIdentityR, kZeroT, sp, &range, &retro);
+                SCOPED_TRACE(backend);
+                EXPECT_NEAR(range, distance < .5f ? 3.f : distance, 1e-6f);
+                EXPECT_NEAR(retro, distance < .5f ? .25f : .75f, 1e-6f);
+            }
+        }
+    }
+}
+
+TEST(Raycast, GroupedOpaqueLayersKeepNearestMaterialAndIndependentGeometry)
+{
+    // A rotating mount keeps every beam pointing along +X. A narrow
+    // foreground box enters the beam during the second group. Its initial
+    // AABB is far away, so a tree based on the initial pose would miss it.
+    constexpr int W = 10;
+    const auto sp = scanParams(1, W);
+    const float angle[] = {0.f};
+    float rotation[W * 9]{}, translation[W * 3]{};
+    for (int m = 0; m < W; ++m) {
+        const float phi = m * 2.f * rpmath::kPi / W;
+        float * r = rotation + 9 * m;
+        r[0] = r[4] = std::cos(phi);
+        r[3] = std::sin(phi);
+        r[1] = -r[3];
+        r[8] = 1.f;
+    }
+    const float box[] = {.5f, .5f, .5f};
+    rc::Scene body, world;
+    for (int i = 0; i < rc::kTlasMinInstances; ++i)
+        body.addInstance(rc::GeomType::kBox, box, .755f);
+    world.addInstance(rc::GeomType::kBox, box, .255f);
+    std::vector<rc::InstanceXform> body_xf;
+    for (int group = 0; group < 3; ++group) {
+        for (int i = 0; i < rc::kTlasMinInstances; ++i) {
+            body_xf.push_back(xformAt(body, i, group == 1 ? 4.5f : 2.5f,
+                i == 0 && group ? 0.f : 100.f + i, 0.f));
+        }
+    }
+    const auto wall = xformAt(world, 0, 4.5f, 0, 0);
+    RayProcessParams pp{};
+    pp.H = 1;
+    pp.W = W;
+    pp.base_signal = 800.f;
+    pp.base_reflectivity = 50.f;
+    pp.range_resolution = .001f;  // quantize sub-mm rotation roundoff as on the sensor
+    pp.max_range = sp.max_range;
+    for (auto backend : {"cpu", "cuda"}) {
+        testutil::BackendEnvGuard env(backend);
+        RayProcessor body_proc(13), ground_proc(14);
+        if (std::strcmp(body_proc.backendName(), backend) != 0) continue;
+        SCOPED_TRACE(backend);
+        for (int sets : {1, 3, 1}) {
+            rc::ScanLayer a{body.view(), 1, body_xf.data(), sets,
+                            kIdentityR, kZeroT, rotation, translation};
+            rc::ScanLayer b{world.view(), 1, &wall, 1,
+                            kIdentityR, kZeroT, rotation, translation};
+            uint32_t range[W], ref_range[W];
+            uint16_t signal[W], nir[W], ref_signal[W], ref_nir[W];
+            uint8_t refl[W], ref_refl[W];
+            float d[W], rho[W], ambient[W];
+            body_proc.castScanProcessed(body.view(), 1, a.xforms, angle, angle,
+                kIdentityR, kZeroT, sp, range, signal, refl, nir, pp,
+                d, rho, ambient, rotation, translation, sets);
+            for (int m = 0; m < W; ++m) {
+                const int g = rc::columnSet(m, W, sets);
+                EXPECT_EQ(range[m], g == 0 ? 0u : g == 1 ? 4000u : 2000u);
+                d[m] = g == 2 ? 2.f : 4.f;
+                rho[m] = ambient[m] = g ? .755f : .255f;
+            }
+            body_proc.processDepth(d, rho, ref_range, ref_signal,
+                                    ref_refl, ref_nir, pp, ambient);
+            body_proc.castOpaquePairProcessed(ground_proc, a, b, angle, angle,
+                sp, range, signal, refl, nir, pp);
+            for (int m = 0; m < W; ++m) {
+                EXPECT_EQ(range[m], ref_range[m]);
+                EXPECT_NEAR(signal[m], ref_signal[m], 1);
+                EXPECT_EQ(refl[m], ref_refl[m]);
+                EXPECT_NEAR(nir[m], ref_nir[m], 1);
+            }
+            EXPECT_THROW(body_proc.castOpaquePairProcessed(body_proc, a, b,
+                angle, angle, sp, range, signal, refl, nir, pp), std::invalid_argument);
+        }
+    }
+}
+
 TEST(Raycast, NearClipSeesThroughCloseHit)
 {
     rc::Scene scene;

@@ -44,13 +44,14 @@ struct Capture {
 
     ~Capture() { release(); encoder.stop(); }
     void start(const OusterMetadata & metadata, double hz = 10,
-               core::PacketDeliveryMode mode = core::PacketDeliveryMode::kBurst) {
+               core::PacketDeliveryMode mode = core::PacketDeliveryMode::kBurst,
+               std::chrono::milliseconds queue_timeout = {}) {
         encoder.start(&metadata, [this](const auto & packet) {
             std::unique_lock lock(mutex);
             packets.push_back(packet.buf);
             cv.notify_all();
             cv.wait(lock, [this] { return !block; });
-        }, hz, mode);
+        }, hz, mode, queue_timeout);
     }
     void release() {
         std::lock_guard lock(mutex);
@@ -178,6 +179,56 @@ TEST(CoreConformance, MetadataFirmwareAdjustmentUsesUnmodifiedProductIdentity)
     EXPECT_EQ(metadata.metadata_str, metadata.core().publishedJson());
 }
 
+TEST(CoreConformance, RecordingWaitsForThePendingSlotAndRetainsEveryScan)
+{
+    MetadataFile file("RNG19_RFL8_SIG16_NIR16");
+    OusterMetadata metadata;
+    double maximum = 0;
+    ASSERT_TRUE(metadata.load(file.path, false, "rev07", false, maximum));
+    for (auto mode : {core::PacketDeliveryMode::kBurst, core::PacketDeliveryMode::kPaced}) {
+        Capture capture;
+        capture.block = true;
+        capture.start(metadata, 10., mode, 2s);
+        const auto frame = fixture::frame(metadata.core());
+        capture.submit(frame);
+        ASSERT_TRUE(capture.wait(1));
+        capture.submit(frame);
+        auto next = std::async(std::launch::async, [&] { capture.submit(frame); });
+        EXPECT_EQ(next.wait_for(30ms), std::future_status::timeout);
+        capture.release();
+        EXPECT_NO_THROW(next.get());
+        ASSERT_TRUE(capture.encoder.flush(2s));
+        EXPECT_EQ(capture.encoder.publishedBatches(), 3u);
+        EXPECT_EQ(capture.encoder.frameIdGaps(), 0u);
+        EXPECT_EQ(capture.encoder.droppedBatches(), 0u);
+        capture.encoder.stop();
+        EXPECT_EQ(capture.packets.size(), 192u);
+    }
+}
+
+TEST(CoreConformance, RecordingTimeoutPreservesPendingScanAndResetWakesProducer)
+{
+    MetadataFile file("RNG19_RFL8_SIG16_NIR16");
+    OusterMetadata metadata;
+    double maximum = 0;
+    ASSERT_TRUE(metadata.load(file.path, false, "rev07", false, maximum));
+    Capture capture;
+    capture.start(metadata, 10., core::PacketDeliveryMode::kBurst, 150ms);
+    const auto frame = fixture::frame(metadata.core());
+    capture.encoder.setSimulationState(true, 0);
+    capture.submit(frame);
+    EXPECT_THROW(capture.submit(frame), std::runtime_error);
+    auto waiter = std::async(std::launch::async, [&] { capture.submit(frame); });
+    EXPECT_EQ(waiter.wait_for(20ms), std::future_status::timeout);
+    capture.encoder.setSimulationState(false, 1);
+    EXPECT_NO_THROW(waiter.get());
+    capture.submit(frame, 1);
+    ASSERT_TRUE(capture.encoder.flush(2s));
+    EXPECT_EQ(capture.encoder.publishedBatches(), 1u);
+    EXPECT_EQ(capture.encoder.frameIdGaps(), 0u);
+    EXPECT_EQ(capture.encoder.droppedBatches(), 1u);
+}
+
 TEST(CoreConformance, CongestedSinkKeepsActiveAndNewestWholeFrameWithoutBlockingProducer)
 {
     MetadataFile file("RNG19_RFL8_SIG16_NIR16");
@@ -202,6 +253,9 @@ TEST(CoreConformance, CongestedSinkKeepsActiveAndNewestWholeFrameWithoutBlocking
     EXPECT_EQ(status, std::future_status::ready);
     EXPECT_EQ(capture.encoder.droppedBatches(), 3u);
     ASSERT_TRUE(capture.wait(128));
+    ASSERT_TRUE(capture.encoder.flush(1s));
+    EXPECT_EQ(capture.encoder.publishedBatches(), 2u);
+    EXPECT_EQ(capture.encoder.frameIdGaps(), 3u);
     capture.encoder.stop();
     ASSERT_EQ(capture.packets.size(), 128u);
     ouster::sdk::core::PacketFormat format(

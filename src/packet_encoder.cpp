@@ -27,15 +27,20 @@ PacketEncoder::~PacketEncoder()
 }
 
 void PacketEncoder::start(const OusterMetadata * meta, RosInterface * ros,
-                          double lidar_hz)
+                          double lidar_hz, ouster_sim_core::PacketDeliveryMode mode,
+                          std::chrono::milliseconds queue_timeout)
 {
     if (!ros) throw std::invalid_argument("packet publisher is null");
-    start(meta, [ros](const auto & packet) { ros->publishLidarPacket(packet); }, lidar_hz);
+    start(meta, [ros](const auto & packet) { ros->publishLidarPacket(packet); },
+          lidar_hz, mode, queue_timeout);
 }
 
 void PacketEncoder::start(const OusterMetadata * meta, PacketSink sink,
-                          double lidar_hz, ouster_sim_core::PacketDeliveryMode mode)
+                          double lidar_hz, ouster_sim_core::PacketDeliveryMode mode,
+                          std::chrono::milliseconds queue_timeout)
 {
+    if (queue_timeout.count() < 0)
+        throw std::invalid_argument("negative packet queue timeout");
     if (!meta || !sink || !std::isfinite(lidar_hz) || lidar_hz <= 0.0) {
         throw std::invalid_argument("packet encoder requires metadata, sink and positive rate");
     }
@@ -53,6 +58,10 @@ void PacketEncoder::start(const OusterMetadata * meta, PacketSink sink,
         paused_ = false;
         simulation_epoch_ = state_generation_ = 0;
         revolution_ = 0;
+        queue_timeout_ = queue_timeout;
+        publish_failed_ = drain_active_ = false;
+        published_batches_.store(0);
+        frame_id_gaps_.store(0);
         dropped_batches_.store(0);
         drain_ready_ = false;
         drain_pkts_.clear();
@@ -60,6 +69,15 @@ void PacketEncoder::start(const OusterMetadata * meta, PacketSink sink,
         drain_producer_period_.reset();
     }
     drain_thread_ = std::thread(&PacketEncoder::drainThreadFunc, this);
+}
+
+bool PacketEncoder::flush(std::chrono::milliseconds timeout)
+{
+    std::unique_lock lock(drain_mtx_);
+    drain_cv_.wait_for(lock, timeout, [this] {
+        return (!drain_ready_ && !drain_active_) || shutdown_.load() || publish_failed_;
+    });
+    return !drain_ready_ && !drain_active_ && !publish_failed_;
 }
 
 void PacketEncoder::stop()
@@ -127,9 +145,20 @@ void PacketEncoder::encodeScan(int64_t stamp_ns, uint64_t epoch,
     bool overwrote = false;
     uint64_t dropped = 0;
     {
-        std::lock_guard<std::mutex> lk(drain_mtx_);
-        // A reset may have occurred while this scan was being encoded.
-        if (epoch != simulation_epoch_) return;
+        std::unique_lock lk(drain_mtx_);
+        if (queue_timeout_.count() > 0) {
+            if (!drain_cv_.wait_for(lk, queue_timeout_, [this, epoch] {
+                    return !drain_ready_ || shutdown_.load() ||
+                           epoch != simulation_epoch_ || publish_failed_;
+                })) {
+                ++dropped_batches_;
+                throw std::runtime_error("timed out waiting for lidar packet queue");
+            }
+            if (publish_failed_)
+                throw std::runtime_error("lidar packet publication failed");
+        }
+        // A reset may have occurred while encoding or waiting for the slot.
+        if (shutdown_.load() || epoch != simulation_epoch_) return;
         drain_producer_period_.reset();
         if (previous_produced_at_ && produced_at > *previous_produced_at_) {
             drain_producer_period_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -146,7 +175,7 @@ void PacketEncoder::encodeScan(int64_t stamp_ns, uint64_t epoch,
         drain_epoch_ = epoch;
         drain_ready_ = true;
     }
-    drain_cv_.notify_one();
+    drain_cv_.notify_all();
     if (overwrote && (dropped == 1 || (dropped & (dropped - 1)) == 0)) {
         RCLCPP_WARN(kLogger,
             "drainThread dropped %lu backlogged batches",
@@ -160,6 +189,9 @@ void PacketEncoder::drainThreadFunc()
     PacketPacingPolicy pacing(periodFromHz(lidar_hz_), delivery_mode_);
     std::vector<ouster_sim_core::EncodedLidarPacket> local_pkts;
     ouster_sensor_msgs::msg::PacketMsg message;
+    // Count missing completed frame IDs in the same epoch. Use the
+    // unwrapped revolution so the hardware frame-id rollover is harmless.
+    std::optional<uint64_t> last_complete;
     uint64_t previous_epoch = 0;
     uint64_t previous_generation = 0;
 
@@ -169,15 +201,18 @@ void PacketEncoder::drainThreadFunc()
         if (shutdown_.load()) return;
         drain_ready_ = false;
         local_pkts.swap(drain_pkts_);
+        drain_cv_.notify_all();
         const auto local_epoch = drain_epoch_;
         auto local_generation = state_generation_;
         if (previous_epoch != local_epoch || previous_generation != local_generation) {
             pacing.reset();
         }
+        if (previous_epoch != local_epoch) last_complete.reset();
         previous_epoch = local_epoch;
         previous_generation = local_generation;
         pacing.resume(std::chrono::steady_clock::now());
         if (local_pkts.empty()) continue;
+        drain_active_ = true;
         pacing.beginFrame(drain_produced_at_, std::chrono::steady_clock::now(),
                           local_pkts.size(), drain_producer_period_);
         try {
@@ -220,11 +255,22 @@ void PacketEncoder::drainThreadFunc()
                 message.buf.swap(packet.bytes);
                 pacing.markPacketPublished();
             }
+            if (local_epoch == simulation_epoch_) {
+                const auto id = local_pkts.front().revolution;
+                if (last_complete && id > *last_complete + 1)
+                    frame_id_gaps_ += id - *last_complete - 1;
+                last_complete = id;
+                ++published_batches_;
+            }
         } catch (const std::exception & e) {
             if (!lk.owns_lock()) lk.lock();
             pacing.reset();
+            publish_failed_ = true;
+            ++dropped_batches_;
             RCLCPP_ERROR(kLogger, "drainThread publish failed: %s", e.what());
         }
+        drain_active_ = false;
+        drain_cv_.notify_all();
     }
 }
 

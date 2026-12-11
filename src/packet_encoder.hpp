@@ -39,15 +39,26 @@ public:
     /// Size the packet buffer and start the drain thread. `meta` and `ros`
     /// must outlive stop().
     void start(const OusterMetadata * meta, RosInterface * ros,
-               double lidar_hz);
+               double lidar_hz,
+               ouster_sim_core::PacketDeliveryMode mode =
+                   ouster_sim_core::PacketDeliveryMode::kPaced,
+               std::chrono::milliseconds queue_timeout = {});
 
     using PacketSink = std::function<void(const ouster_sensor_msgs::msg::PacketMsg &)>;
     /// Alternate sink for reusable ROS producers and transport conformance.
     /// The sink runs only on the drain thread and must outlive stop().
     void start(const OusterMetadata * meta, PacketSink sink, double lidar_hz,
                ouster_sim_core::PacketDeliveryMode mode =
-                   ouster_sim_core::PacketDeliveryMode::kPaced);
+                   ouster_sim_core::PacketDeliveryMode::kPaced,
+               std::chrono::milliseconds queue_timeout = {});
 
+    /// Zero timeout keeps the latest pending scan. With a positive
+    /// timeout encodeScan waits for the slot, throwing on timeout or
+    /// publisher failure so a recording cannot silently lose a batch.
+    /// Counters describe the local publisher, not remote DDS delivery.
+    uint64_t publishedBatches() const { return published_batches_.load(); }
+    uint64_t frameIdGaps() const { return frame_id_gaps_.load(); }
+    bool flush(std::chrono::milliseconds timeout);
     uint64_t droppedBatches() const { return dropped_batches_.load(); }
 
     /// Stop and join the drain thread. Idempotent.
@@ -91,6 +102,11 @@ private:
     std::mutex drain_mtx_;
     std::condition_variable drain_cv_;
     bool drain_ready_ = false;
+    bool drain_active_ = false;
+    bool publish_failed_ = false;
+    std::chrono::milliseconds queue_timeout_{0};
+    std::atomic<uint64_t> published_batches_{0};
+    std::atomic<uint64_t> frame_id_gaps_{0};
     bool paused_ = false;
     uint64_t simulation_epoch_ = 0;
     uint64_t state_generation_ = 0;

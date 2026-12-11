@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <curand_kernel.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -93,6 +94,21 @@ void launchResampleKernel(
     CUDA_CHECK(cudaGetLastError());
 }
 
+// Keep all material channels from the same hit. Infinite misses and
+// exact ties use the same strict comparison as the host reference.
+__global__ void mergeOpaqueKernel(
+    float * depth, float * retro, float * nir,
+    const float * other_depth, const float * other_retro,
+    const float * other_nir, int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && other_depth[i] < depth[i]) {
+        depth[i] = other_depth[i];
+        retro[i] = other_retro[i];
+        nir[i] = other_nir[i];
+    }
+}
+
 /// Per-thread arguments for the raycast kernel that don't vary per ray.
 /// Passed by value like ResampleParams. ScanParams dominates the size (it
 /// carries the scan's obscurant volumes inline — see rc::kMaxObscurants),
@@ -103,6 +119,7 @@ struct RcCastArgs {
     float st[3];
     rc::ScanParams sp;
     int n_instances;
+    int sets;
 };
 
 /// Full per-beam raycast: one thread per output pixel, executing the SAME
@@ -134,6 +151,10 @@ __global__ void castScanKernel(
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n) return;
 
+    if (args.sets > 1 && args.n_instances > 0) {
+        const int group = rc::columnSet(idx % args.sp.W, args.sp.W, args.sets);
+        xforms += static_cast<size_t>(group) * args.n_instances;
+    }
     float range, retro, nirv;
     rc::rcCastOneRay(instances, args.n_instances, verts, texcoords,
                      tris, order, nodes, response_texels,
@@ -378,7 +399,8 @@ namespace {
 
 class CudaBackend final : public Backend {
 public:
-    CudaBackend(uint64_t seed, cudaStream_t stream) : seed_(seed), stream_(stream) {}
+    CudaBackend(uint64_t seed, cudaStream_t stream, int device)
+        : seed_(seed), stream_(stream), device_(device) {}
 
     ~CudaBackend() override
     {
@@ -405,6 +427,7 @@ public:
         if (d_tlas_nodes_)  cudaFree(d_tlas_nodes_);
         if (d_tlas_order_)  cudaFree(d_tlas_order_);
         if (d_rand_states_) cudaFree(d_rand_states_);
+        if (pair_ready_)    cudaEventDestroy(pair_ready_);
         if (stream_)        cudaStreamDestroy(stream_);
     }
 
@@ -518,7 +541,7 @@ public:
         const rc::ScanParams & sp,
         const float * col_r,
         const float * col_t,
-        bool write_nir)
+        bool write_nir, int sets = 1)
     {
         const int out_n = sp.H * sp.W;
         if (write_nir) ensureNirBuffer(out_n);
@@ -539,19 +562,33 @@ public:
                 cudaMemcpyHostToDevice, stream_));
         }
 
-        if (scene.n_instances > 0) {
+        // The transform count may grow while immutable geometry (and its
+        // version) stays unchanged, e.g. as a sweep history fills.
+        const size_t count = static_cast<size_t>(scene.n_instances) * sets;
+        if (count > rc_xforms_cap_) {
+            realloc_(d_rc_xforms_, count * sizeof(rc::InstanceXform));
+            rc_xforms_cap_ = count;
+        }
+        if (count > 0) {
             CUDA_CHECK(cudaMemcpyAsync(d_rc_xforms_, xforms,
-                static_cast<size_t>(scene.n_instances) *
-                    sizeof(rc::InstanceXform),
-                cudaMemcpyHostToDevice, stream_));
+                count * sizeof(rc::InstanceXform), cudaMemcpyHostToDevice, stream_));
         }
 
-        // Top-level BVH over the instances' world AABBs, rebuilt on the host
-        // from this scan's transforms and uploaded alongside them (both are
-        // per-scan data of the same size class). Without it every ray tests
-        // every instance. Empty below rc::kTlasMinInstances → the kernel gets
-        // nullptr and falls back to the linear scan.
-        rc::buildTlas(xforms, scene.n_instances, tlas_host_);
+        // One conservative tree covers every pose. Leaf traversal still
+        // tests each instance's exact AABB and transform for this column.
+        const auto * bounds = xforms;
+        if (sets > 1 && scene.n_instances >= rc::kTlasMinInstances) {
+            swept_.assign(xforms, xforms + scene.n_instances);
+            for (size_t i = scene.n_instances; i < count; ++i) {
+                auto & box = swept_[i % scene.n_instances];
+                for (int a = 0; a < 3; ++a) {
+                    box.bmin[a] = std::min(box.bmin[a], xforms[i].bmin[a]);
+                    box.bmax[a] = std::max(box.bmax[a], xforms[i].bmax[a]);
+                }
+            }
+            bounds = swept_.data();
+        }
+        rc::buildTlas(bounds, scene.n_instances, tlas_host_);
         const int n_tlas_nodes = static_cast<int>(tlas_host_.nodes.size());
         if (n_tlas_nodes > 0) {
             const size_t node_bytes =
@@ -578,6 +615,7 @@ public:
         for (int i = 0; i < 3; ++i) args.st[i] = sensor_t[i];
         args.sp = sp;
         args.n_instances = scene.n_instances;
+        args.sets = sets;
 
         const int grid = (out_n + kBlock - 1) / kBlock;
         castScanKernel<<<grid, kBlock, 0, stream_>>>(
@@ -659,11 +697,89 @@ public:
         const float * col_r,
         const float * col_t) override
     {
-        const int out_n = sp.H * sp.W;
+        castScanProcessedGrouped(scene, scene_version, xforms, 1,
+            beam_alt_deg, beam_az_deg, sensor_r, sensor_t, sp,
+            range_out, signal_out, reflectivity_out, nearir_out,
+            pp, nullptr, nullptr, nullptr, col_r, col_t);
+    }
+
+    void castScanProcessedGrouped(
+        const rc::SceneView & scene,
+        uint64_t scene_version,
+        const rc::InstanceXform * xforms,
+        int xform_sets,
+        const float * beam_alt_deg,
+        const float * beam_az_deg,
+        const float sensor_r[9],
+        const float sensor_t[3],
+        const rc::ScanParams & sp,
+        uint32_t * range_out,
+        uint16_t * signal_out,
+        uint8_t * reflectivity_out,
+        uint16_t * nearir_out,
+        const RayProcessParams & pp,
+        float * /*depth_scratch*/,
+        float * /*retro_scratch*/,
+        float * /*nir_scratch*/,
+        const float * col_r,
+        const float * col_t) override
+    {
         launchCastScan(scene, scene_version, xforms,
                        beam_alt_deg, beam_az_deg, sensor_r, sensor_t, sp,
-                       col_r, col_t, true);
+                       col_r, col_t, true, xform_sets);
+        finishScan(range_out, signal_out, reflectivity_out, nearir_out, pp);
+    }
 
+    void castOpaquePairProcessed(
+        Backend & other,
+        const rc::ScanLayer & first, const rc::ScanLayer & second,
+        const float * beam_alt_deg, const float * beam_az_deg,
+        const rc::ScanParams & sp,
+        uint32_t * range_out, uint16_t * signal_out,
+        uint8_t * reflectivity_out, uint16_t * nearir_out,
+        const RayProcessParams & pp) override
+    {
+        auto * world = dynamic_cast<CudaBackend *>(&other);
+        if (!world || device_ != world->device_) {
+            Backend::castOpaquePairProcessed(other, first, second,
+                beam_alt_deg, beam_az_deg, sp, range_out, signal_out,
+                reflectivity_out, nearir_out, pp);
+            return;
+        }
+        if (!pair_ready_)
+            CUDA_CHECK(cudaEventCreateWithFlags(&pair_ready_, cudaEventDisableTiming));
+        auto cast = [&](CudaBackend & processor, const rc::ScanLayer & layer) {
+            processor.launchCastScan(layer.scene, layer.version, layer.xforms,
+                beam_alt_deg, beam_az_deg, layer.sensor_r, layer.sensor_t, sp,
+                layer.col_r, layer.col_t, true, layer.sets);
+        };
+        try {
+            cast(*world, second);
+            CUDA_CHECK(cudaEventRecord(pair_ready_, world->stream_));
+            cast(*this, first);
+            CUDA_CHECK(cudaStreamWaitEvent(stream_, pair_ready_, 0));
+            const int n = sp.H * sp.W;
+            mergeOpaqueKernel<<<(n + kBlock - 1) / kBlock, kBlock, 0, stream_>>>(
+                static_cast<float *>(d_depth_), static_cast<float *>(d_retro_),
+                static_cast<float *>(d_nir_f_),
+                static_cast<const float *>(world->d_depth_),
+                static_cast<const float *>(world->d_retro_),
+                static_cast<const float *>(world->d_nir_f_), n);
+            CUDA_CHECK(cudaGetLastError());
+            finishScan(range_out, signal_out, reflectivity_out, nearir_out, pp);
+        } catch (...) {
+            // Don't release borrowed scan inputs with transfers outstanding.
+            cudaStreamSynchronize(world->stream_);
+            cudaStreamSynchronize(stream_);
+            throw;
+        }
+    }
+
+    void finishScan(uint32_t * range_out, uint16_t * signal_out,
+                    uint8_t * reflectivity_out, uint16_t * nearir_out,
+                    const RayProcessParams & pp)
+    {
+        const int out_n = pp.H * pp.W;
         const bool need_rand = noiseEnabled(pp);
         if (need_rand) ensureRandStates(out_n);
         launchRayProcessKernel(
@@ -716,12 +832,6 @@ private:
                static_cast<size_t>(sv.n_nodes) * sizeof(rc::MeshBvhNode));
         upload(d_rc_response_, rc_response_cap_, sv.response_texels,
                static_cast<size_t>(sv.n_response_bytes));
-        if (rc_xforms_cap_ < sv.n_instances) {
-            realloc_(d_rc_xforms_,
-                static_cast<size_t>(sv.n_instances) *
-                    sizeof(rc::InstanceXform));
-            rc_xforms_cap_ = sv.n_instances;
-        }
         rc_scene_version_ = version;
         rc_scene_version_valid_ = true;
     }
@@ -848,6 +958,9 @@ private:
 
     uint64_t seed_ = 0;
     cudaStream_t stream_ = nullptr;
+    int device_;
+    cudaEvent_t pair_ready_ = nullptr;
+    std::vector<rc::InstanceXform> swept_;
 
     // Device buffers — noise processing
     void * d_depth_   = nullptr;
@@ -896,7 +1009,7 @@ private:
     int rc_order_cap_ = 0;
     int rc_nodes_cap_ = 0;
     int rc_response_cap_ = 0;
-    int rc_xforms_cap_ = 0;
+    size_t rc_xforms_cap_ = 0;
     uint64_t rc_scene_version_ = 0;
     bool rc_scene_version_valid_ = false;
 
@@ -923,13 +1036,16 @@ std::unique_ptr<Backend> makeCudaBackend(uint64_t seed)
         return nullptr;
     }
 
+    int device;
+    if (cudaGetDevice(&device) != cudaSuccess)
+        return nullptr;
     cudaStream_t s = nullptr;
     err = cudaStreamCreate(&s);
     if (err != cudaSuccess) {
         cudaGetLastError();
         return nullptr;
     }
-    return std::make_unique<CudaBackend>(seed, s);
+    return std::make_unique<CudaBackend>(seed, s, device);
 }
 
 }  // namespace gz_gpu_ouster_lidar

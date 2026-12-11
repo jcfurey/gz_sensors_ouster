@@ -183,6 +183,35 @@ void RayProcessor::castScanProcessed(
         depth_scratch, retro_scratch, nir_scratch, col_r, col_t);
 }
 
+void RayProcessor::castOpaquePairProcessed(
+    RayProcessor & other,
+    const rc::ScanLayer & first, const rc::ScanLayer & second,
+    const float * beam_alt_deg, const float * beam_az_deg,
+    const rc::ScanParams & sp,
+    uint32_t * range_out, uint16_t * signal_out,
+    uint8_t * reflectivity_out, uint16_t * nearir_out,
+    const RayProcessParams & pp)
+{
+    if (&other == this || sp.n_obscurants != 0 || sp.H <= 0 || sp.W <= 0 ||
+        pp.H != sp.H || pp.W != sp.W)
+        throw std::invalid_argument("Opaque casts require two processors, matching dimensions and no volumes");
+    for (const auto * layer : {&first, &second}) {
+        if (layer->sets <= 0 || layer->sets > sp.W ||
+            !layer->sensor_r || !layer->sensor_t ||
+            ((layer->col_r == nullptr) != (layer->col_t == nullptr)) ||
+            (layer->scene.n_instances && !layer->xforms))
+            throw std::invalid_argument("Invalid opaque layer transforms");
+        for (int i = 0; i < layer->scene.n_instances; ++i) {
+            const auto & inst = layer->scene.instances[i];
+            if (inst.transmit > 0 || inst.response_offset >= 0)
+                throw std::invalid_argument("Opaque casts require non-transmissive scalar materials");
+        }
+    }
+    backend_->castOpaquePairProcessed(*other.backend_, first, second,
+        beam_alt_deg, beam_az_deg, sp, range_out, signal_out,
+        reflectivity_out, nearir_out, pp);
+}
+
 bool RayProcessor::usesCpuFallback() const
 {
     return backend_ && std::strcmp(backend_->name(), "cpu") == 0;

@@ -155,7 +155,7 @@ struct ScanParams {
     int H = 0;                 ///< beam count (output rows)
     int W = 0;                 ///< columns per frame (output cols)
     float max_range = 120.0f;  ///< metres; hits beyond this are misses
-    float near_clip = 0.3f;    ///< metres; hits closer than this are ignored
+    float near_clip = 0.3f;    ///< inclusive minimum reported range, from lidar origin [m]
     float beam_origin_m = 0.0f;  ///< lidar-origin→beam-origin offset (metres)
     // Ambient-illumination model for the NEAR_IR channel (Ouster NIR counts
     // ambient sunlight reflected off the scene, not laser return):
@@ -188,6 +188,14 @@ struct ScanParams {
     /// spatial key; changing this salt decorrelates successive scans.
     uint32_t rng_salt = 0;
 };
+
+// Intersectors use travel from the rotating beam origin. The instrument
+// adds this offset back to travel when reporting a range. The blind zone
+// is clipped (including housing geometry), as for other Gazebo rays.
+GZ_OUSTER_HD inline float beamNear(const ScanParams & sp)
+{
+    return rpmath::gzm::fmax_(0.0f, sp.near_clip - sp.beam_origin_m);
+}
 
 // ScanParams is copied into kernel argument space by every backend. OpenCL's
 // floor for CL_DEVICE_MAX_PARAMETER_SIZE is 1 KB and real Level Zero / CUDA /
@@ -1152,7 +1160,7 @@ GZ_OUSTER_HD inline bool rcSelectMediumSegment(
     float & b_out, float & beta_out, float & k_out, float & tau_out,
     bool & use_exp_out, float * profile_mass_out)
 {
-    const float t_start = rpmath::gzm::fmax_(sp.near_clip, 0.0f);
+    const float t_start = beamNear(sp);
     if (t_start >= t_end) {
         total_out = 0.0f;
         return false;
@@ -1278,7 +1286,7 @@ GZ_OUSTER_HD inline bool rcSampleMediumReturn(
     // below runs up to seven times per ray and this head never changes.
     float tau_head = 0.0f;
     (void)rcOpticalDepth(sp, o, d, 0.0f,
-                         rpmath::gzm::fmax_(sp.near_clip, 0.0f),
+                         beamNear(sp),
                          nullptr, &tau_head);
 
     float total = 0.0f;
@@ -1521,10 +1529,15 @@ GZ_OUSTER_HD inline void rcCastOneRay(
     const RcV3 d = rcRotate(sr, d_s);
 
     const float t_budget = sp.max_range - n_off;
+    // The primitive tests use an open interval. Allow one ULP for
+    // subtraction of the primitive extent at the inclusive boundary.
+    // Always exclude zero-distance self hits.
+    const float boundary = rpmath::gzm::nextafter_(beamNear(sp), 0.0f);
+    const float t_min = rpmath::gzm::nextafter_(boundary, 0.0f);
 
     int inst0 = -1, tri0 = -1;
     const float t0 = rcNearestHit(instances, n_instances, verts, tris, order,
-                                  nodes, xforms, o, d, sp.near_clip, t_budget,
+                                  nodes, xforms, o, d, t_min, t_budget,
                                   inst0, tri0,
                                   tlas_nodes, tlas_order, n_tlas_nodes);
     if (inst0 < 0) {
@@ -1568,7 +1581,7 @@ GZ_OUSTER_HD inline void rcCastOneRay(
     const float tau = rpmath::gzm::fmin_(
         rpmath::gzm::fmax_(material0.transmit, 0.0f), 1.0f);
     rho *= (1.0f - tau);
-    float range = t0 + n_off;
+    float range = rpmath::gzm::fmax_(sp.near_clip, t0 + n_off);
 
     // Candidates sit at DIFFERENT depths, so a medium dims them by different
     // amounts and the arbitration below has to compare what the detector

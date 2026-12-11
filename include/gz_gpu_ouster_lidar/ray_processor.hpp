@@ -117,6 +117,7 @@ class Backend;
 // only references/pointers appear in this interface).
 namespace rc {
 struct SceneView;
+struct ScanLayer;
 struct InstanceXform;
 struct ScanParams;
 }  // namespace rc
@@ -212,8 +213,8 @@ public:
     /// backends whose raycaster and processor communicate through host memory.
     /// `xform_sets` > 1: `xforms` holds that many consecutive sets of
     /// scene.n_instances transforms, captured as the sensor swept successive
-    /// column groups; the CPU backend casts each group with its own set and
-    /// the GPU backends cast every column with the middle one.
+    /// column groups. Each group uses its own set on CPU and CUDA.
+    /// Other backends use the host reference cast for grouped transforms.
     void castScanProcessed(
         const rc::SceneView & scene,
         uint64_t scene_version,
@@ -234,6 +235,19 @@ public:
         const float * col_r = nullptr,
         const float * col_t = nullptr,
         int xform_sets = 1);
+
+    /// Cast two opaque, single-return layers with independent geometry
+    /// caches. The nearer hit supplies all channels (first wins ties).
+    /// Synthesize noise only once. CUDA keeps both raw scans on device.
+    /// Requires distinct processors and no media or transmissive surfaces.
+    void castOpaquePairProcessed(
+        RayProcessor & other,
+        const rc::ScanLayer & first, const rc::ScanLayer & second,
+        const float * beam_alt_deg, const float * beam_az_deg,
+        const rc::ScanParams & sp,
+        uint32_t * range_out, uint16_t * signal_out,
+        uint8_t * reflectivity_out, uint16_t * nearir_out,
+        const RayProcessParams & pp);
 
     /// Returns true when the active backend is the CPU fallback (no GPU
     /// path is compiled in, or all GPU probes failed at construction).

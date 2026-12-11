@@ -91,6 +91,7 @@ GZ_OUSTER_HD inline float sin_(float x)      { return sycl::sin(x); }
 GZ_OUSTER_HD inline float asin_(float x)     { return sycl::asin(x); }
 GZ_OUSTER_HD inline float atan2_(float y, float x) { return sycl::atan2(y, x); }
 GZ_OUSTER_HD inline float floor_(float x)    { return sycl::floor(x); }
+GZ_OUSTER_HD inline float nextafter_(float x, float y) { return sycl::nextafter(x, y); }
 GZ_OUSTER_HD inline float fabs_(float x)     { return sycl::fabs(x); }
 GZ_OUSTER_HD inline bool  isfinite_(float x) { return sycl::isfinite(x); }
 #else
@@ -104,6 +105,7 @@ GZ_OUSTER_HD inline float sin_(float x)      { return std::sin(x); }
 GZ_OUSTER_HD inline float asin_(float x)     { return std::asin(x); }
 GZ_OUSTER_HD inline float atan2_(float y, float x) { return std::atan2(y, x); }
 GZ_OUSTER_HD inline float floor_(float x)    { return std::floor(x); }
+GZ_OUSTER_HD inline float nextafter_(float x, float y) { return std::nextafter(x, y); }
 GZ_OUSTER_HD inline float fabs_(float x)     { return std::fabs(x); }
 GZ_OUSTER_HD inline bool  isfinite_(float x) { return std::isfinite(x); }
 #endif

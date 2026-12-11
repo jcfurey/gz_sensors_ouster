@@ -112,9 +112,7 @@ public:
     /// castScanProcessed with `xform_sets` consecutive transform sets of
     /// scene.n_instances each, captured as the sensor swept successive
     /// column groups; column m uses set rc::columnSet(m, W, xform_sets).
-    /// The default casts every column with the middle set, for backends
-    /// whose kernels take one set per scan; the CPU backend casts each
-    /// group with its own.
+    /// Backends without grouped kernels use a host reference cast.
     virtual void castScanProcessedGrouped(
         const rc::SceneView & scene,
         uint64_t scene_version,
@@ -134,19 +132,26 @@ public:
         float * retro_scratch,
         float * nir_scratch,
         const float * col_r,
-        const float * col_t)
-    {
-        const auto middle = static_cast<size_t>(xform_sets / 2) *
-                            static_cast<size_t>(scene.n_instances);
-        castScanProcessed(scene, scene_version, xforms + middle,
-                          beam_alt_deg, beam_az_deg, sensor_r, sensor_t, sp,
-                          range_out, signal_out, reflectivity_out, nearir_out,
-                          pp, depth_scratch, retro_scratch, nir_scratch,
-                          col_r, col_t);
-    }
+        const float * col_t);
 
-    /// Short identifier: "cuda", "hip", "sycl", or "cpu".
+    virtual void castOpaquePairProcessed(
+        Backend & other,
+        const rc::ScanLayer & first, const rc::ScanLayer & second,
+        const float * beam_alt_deg, const float * beam_az_deg,
+        const rc::ScanParams & sp,
+        uint32_t * range_out, uint16_t * signal_out,
+        uint8_t * reflectivity_out, uint16_t * nearir_out,
+        const RayProcessParams & pp);
+
     virtual const char * name() const = 0;
+
+private:
+    void castLayerOnHost(const rc::ScanLayer & layer,
+                         const float * alt, const float * az,
+                         const rc::ScanParams & sp,
+                         float * depth, float * retro, float * nir);
+    std::vector<rc::Tlas> tlas_sets_;
+    std::vector<float> pair_scratch_;
 };
 
 // Factories. Return nullptr if the backend is not compiled in OR if it is

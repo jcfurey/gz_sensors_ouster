@@ -81,44 +81,6 @@ public:
                      static_cast<int>(tlas_.nodes.size()));
     }
 
-    void castScanProcessedGrouped(
-        const rc::SceneView & scene,
-        uint64_t /*scene_version*/,
-        const rc::InstanceXform * xforms,
-        int xform_sets,
-        const float * beam_alt_deg,
-        const float * beam_az_deg,
-        const float sensor_r[9],
-        const float sensor_t[3],
-        const rc::ScanParams & sp,
-        uint32_t * range_out,
-        uint16_t * signal_out,
-        uint8_t * reflectivity_out,
-        uint16_t * nearir_out,
-        const RayProcessParams & pp,
-        float * depth_scratch,
-        float * retro_scratch,
-        float * nir_scratch,
-        const float * col_r,
-        const float * col_t) override
-    {
-        // One top-level BVH per set, as castScan builds one per scan.
-        xform_sets = std::max(1, xform_sets);
-        tlas_sets_.resize(static_cast<size_t>(xform_sets));
-        for (int s = 0; s < xform_sets; ++s) {
-            rc::buildTlas(xforms + static_cast<size_t>(s) *
-                                       static_cast<size_t>(scene.n_instances),
-                          scene.n_instances, tlas_sets_[static_cast<size_t>(s)]);
-        }
-        rc::castScanGrouped(scene, xforms, xform_sets, tlas_sets_.data(),
-                            beam_alt_deg, beam_az_deg, sensor_r, sensor_t, sp,
-                            depth_scratch, retro_scratch, col_r, col_t,
-                            nir_scratch);
-        processDepth(depth_scratch, retro_scratch,
-                     range_out, signal_out, reflectivity_out, nearir_out,
-                     pp, nir_scratch);
-    }
-
     const char * name() const override { return "cpu"; }
 
 private:
@@ -136,10 +98,90 @@ private:
     uint64_t seed_;
     uint64_t frame_counter_ = 0;
     rc::Tlas tlas_;   // per-scan top-level BVH; capacity reused
-    std::vector<rc::Tlas> tlas_sets_;   // one per transform set (grouped casts)
 };
 
 }  // namespace
+
+void Backend::castLayerOnHost(const rc::ScanLayer & layer,
+                              const float * alt, const float * az,
+                              const rc::ScanParams & sp,
+                              float * depth, float * retro, float * nir)
+{
+    const auto & scene = layer.scene;
+    if (layer.sets == 1 || !scene.n_instances) {
+        rc::castScan(scene, layer.xforms, alt, az, layer.sensor_r, layer.sensor_t,
+                     sp, depth, retro, layer.col_r, layer.col_t, nir);
+        return;
+    }
+    tlas_sets_.resize(static_cast<size_t>(layer.sets));
+    for (int i = 0; i < layer.sets; ++i) {
+        rc::buildTlas(layer.xforms + static_cast<size_t>(i) * scene.n_instances,
+                      scene.n_instances, tlas_sets_[i]);
+    }
+    rc::castScanGrouped(scene, layer.xforms, layer.sets, tlas_sets_.data(),
+                        alt, az, layer.sensor_r, layer.sensor_t, sp,
+                        depth, retro, layer.col_r, layer.col_t, nir);
+}
+
+void Backend::castScanProcessedGrouped(
+    const rc::SceneView & scene,
+    uint64_t scene_version,
+    const rc::InstanceXform * xforms,
+    int xform_sets,
+    const float * beam_alt_deg,
+    const float * beam_az_deg,
+    const float sensor_r[9],
+    const float sensor_t[3],
+    const rc::ScanParams & sp,
+    uint32_t * range_out,
+    uint16_t * signal_out,
+    uint8_t * reflectivity_out,
+    uint16_t * nearir_out,
+    const RayProcessParams & pp,
+    float * depth_scratch,
+    float * retro_scratch,
+    float * nir_scratch,
+    const float * col_r,
+    const float * col_t)
+{
+    castLayerOnHost({scene, scene_version, xforms, xform_sets,
+                     sensor_r, sensor_t, col_r, col_t},
+                    beam_alt_deg, beam_az_deg, sp,
+                    depth_scratch, retro_scratch, nir_scratch);
+    processDepth(depth_scratch, retro_scratch, range_out, signal_out,
+                 reflectivity_out, nearir_out, pp, nir_scratch);
+}
+
+void Backend::castOpaquePairProcessed(
+    Backend & other,
+    const rc::ScanLayer & first, const rc::ScanLayer & second,
+    const float * beam_alt_deg, const float * beam_az_deg,
+    const rc::ScanParams & sp,
+    uint32_t * range_out, uint16_t * signal_out,
+    uint8_t * reflectivity_out, uint16_t * nearir_out,
+    const RayProcessParams & pp)
+{
+    const size_t n = static_cast<size_t>(sp.H) * sp.W;
+    pair_scratch_.resize(6 * n);
+    auto * depth = pair_scratch_.data();
+    auto * retro = depth + n;
+    auto * nir = retro + n;
+    auto * other_depth = nir + n;
+    auto * other_retro = other_depth + n;
+    auto * other_nir = other_retro + n;
+    castLayerOnHost(first, beam_alt_deg, beam_az_deg, sp, depth, retro, nir);
+    other.castLayerOnHost(second, beam_alt_deg, beam_az_deg, sp,
+                          other_depth, other_retro, other_nir);
+    for (size_t i = 0; i < n; ++i) {
+        if (other_depth[i] < depth[i]) {
+            depth[i] = other_depth[i];
+            retro[i] = other_retro[i];
+            nir[i] = other_nir[i];
+        }
+    }
+    processDepth(depth, retro, range_out, signal_out,
+                 reflectivity_out, nearir_out, pp, nir);
+}
 
 std::unique_ptr<Backend> makeCpuBackend(uint64_t seed)
 {
