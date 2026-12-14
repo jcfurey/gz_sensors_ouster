@@ -40,12 +40,8 @@
        builtin_interfaces/msg/time.hpp. -->
   <depend>rcl_interfaces</depend>
   <depend>builtin_interfaces</depend>
-  <!-- ouster_ros provides the ouster_client library that defines
-       SensorInfo / PacketFormat / PacketWriter symbols used by the plugin.
-       PacketWriter setters are inline templates, but the SensorInfo(json)
-       constructor and PacketFormat::PacketFormat(SensorInfo) live in
-       ouster-sdk/ouster_client/src/{sensor_info,parsing}.cpp — runtime
-       link dep, not build-only. -->
+  <!-- ouster_ros provides SDK headers and runtime symbols for packet
+       encoding and metadata in both the 1.0.1 and 0.16.2 builds. -->
   <depend>ouster_ros</depend>
 
   <!-- Eigen is only used in the .cpp (Eigen::Map), not in our public headers,

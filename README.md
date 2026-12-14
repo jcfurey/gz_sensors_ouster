@@ -14,8 +14,8 @@ hardware -- no driver changes needed.
   APUs, with unified-memory fast path), **SYCL** (Intel iGPU + Arc, via
   oneAPI DPC++ or AdaptiveCpp). Automatic CPU fallback when no GPU
   toolchain is compiled in or no device is found at runtime.
-- Native `PacketMsg` encoding via Ouster SDK `PacketWriter` (RANGE, SIGNAL,
-  REFLECTIVITY, NEAR_IR channels)
+- Native `PacketMsg` encoding via the Ouster SDK (RANGE, SIGNAL, REFLECTIVITY,
+  NEAR_IR channels)
 - Exported `gz_sensors_ouster_core` ROS facade over the pinned, ROS-free
   `ouster_sim_core` submodule shared with AGX. Metadata, product profiles,
   packet bytes and pacing use the same implementation. Both providers run
@@ -98,10 +98,10 @@ XYZ lookup table for calibrated 3D projection.
 
 ## Supported ROS 2 / Gazebo versions
 
-The build is **version-agnostic**: `CMakeLists.txt` discovers Gazebo through the
-`gz_*_vendor` CMake shims (`find_package(gz-sim)` with no version suffix), so
-the same source builds against whichever Gazebo your ROS 2 distro vendors. CI
-builds all three:
+`CMakeLists.txt` discovers the Gazebo version provided by each ROS 2 distro
+through the `gz_*_vendor` CMake shims. CI pairs every distro below with
+Ouster SDK **1.0.1** (the workspace default) and **0.16.2** (compatibility).
+Each job checks packet encoding against the sensor recordings in its SDK.
 
 | ROS 2 distro | Gazebo release | gz-sim | Status |
 |--------------|----------------|--------|--------|
@@ -118,8 +118,8 @@ builds the requested Gazebo from source, matching just the major version.
 - **Gazebo** Harmonic, Ionic, or Jetty — provided by the `gz_*_vendor`
   packages of your ROS 2 distro (see the table above)
 - **ROS 2** Jazzy, Kilted, or Lyrical with `rclcpp`, `sensor_msgs`, `std_msgs`
-- **Ouster SDK** (via the `ouster-ros` submodule -- run
-  `git submodule update --init --recursive`)
+- **Ouster SDK** from the `ouster-ros` driver checkout in the same workspace
+  (see [Workspace setup](#workspace-setup))
 - **Eigen3**
 - **GPU toolchain** (optional, any of):
   - **CUDA Toolkit** (NVIDIA) -- detected automatically via `nvcc`
@@ -206,20 +206,21 @@ the TurtleBot warehouse, hills, and sewer worlds.
 
 ## Workspace setup
 
-`ouster-ros` is not available at the required API version via apt, so both
-packages must be source-built. The provided `gz_sensors_ouster.repos` file
-pins the exact commits used by CI:
+Build both packages from source. The [workspace manifest](gz_sensors_ouster.repos)
+selects the plugin's `integration/ouster-sdk-1.0.1` branch and pins the
+`ouster-ros` revision used by the SDK 1.0.1 CI jobs. Import recursively to
+fetch each repository's recorded submodule revisions.
 
 ```bash
 mkdir -p ~/ros2_ws/src && cd ~/ros2_ws
-vcs import --recursive src < /path/to/gz_sensors_ouster.repos   # or after cloning:
-# vcs import --recursive src < src/gz_sensors_ouster/gz_sensors_ouster.repos
+vcs import --recursive src < /path/to/gz_sensors_ouster.repos
 
 # Install system dependencies (Gazebo vendor packages, Eigen, etc.)
 rosdep update && rosdep install --from-paths src --rosdistro=jazzy -y --ignore-src
 
 source /opt/ros/jazzy/setup.bash
-colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+  -DOUSTER_SIM_CORE_SDK_TEST_DATA_DIR="$PWD/src/ouster-ros/ouster-ros/ouster-sdk/tests"
 ```
 
 Sourcing the workspace (`source install/setup.bash`) also prepends the
@@ -228,10 +229,9 @@ environment hook), so `gz sim` started from any shell or launch file finds
 `libgz_sensors_ouster.so` — the example launches no longer need to be the
 ones that set it.
 
-> **Note:** `ouster-ros` is pinned to an exact commit SHA in
-> `gz_sensors_ouster.repos`.  To advance the dependency, update the SHA there
-> and in the three other places that mirror it: `ci.yaml`,
-> `Dockerfile`, and `.claude/hooks/session-start.sh`.
+When advancing the default driver, update the full commit SHA in the
+manifest, the primary entry in [CI](.github/workflows/ci.yaml), `Dockerfile`,
+and `.claude/hooks/session-start.sh` together. CI checks these pins agree.
 
 ## Build
 
@@ -1229,8 +1229,8 @@ noise params to 0 falls back to the ouster_ros default literals
    panel, bilinearly samples planar depth, and divides by the ray/axis
    cosine to recover Euclidean range — then the noise kernel
    (range/signal/reflectivity/near-IR with reflectivity-dependent
-   effects), then PacketWriter encodes the result. The GPU backends use
-   one device stream per sensor; the CPU backend uses OpenMP for
+   effects). The shared core encodes the result using the driver's SDK.
+   The GPU backends use one device stream per sensor. The CPU uses OpenMP for
    resample and runs noise sequentially.
 6. **drainThreadFunc()** publishes packets with rolling-shutter inter-packet
    timing. Pacing follows producer arrival time at the current real-time

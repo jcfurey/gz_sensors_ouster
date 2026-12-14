@@ -47,13 +47,10 @@ ARG CUDA_DISTRO=ubuntu2404
 ARG CUDA_PKG_VERSION=12-6
 ARG CUDA_HOME_VERSION=12.6
 
-# ouster-ros is pinned to the jcfurey fork (carries an in-tree ouster-sdk
-# submodule at v0.16.2+); the apt ros-${ROS_DISTRO}-ouster-ros lags and exposes
-# an older PacketWriter API the plugin no longer targets. Pinned to an exact
-# commit for reproducibility (same SHA as the package's CI). turtlebot3 is pinned
-# for the genuine waffle *description* (geometry only).
+# Use the same driver and SDK 1.0.1 as gz_sensors_ouster.repos and CI.
+# TurtleBot3 supplies the waffle description (geometry only).
 ARG OUSTER_ROS_REPO=https://github.com/jcfurey/ouster-ros.git
-ARG OUSTER_ROS_REF=57be1cac6ad617d5a759160b7f98fd1c154e075d
+ARG OUSTER_ROS_REF=10d706deee41d7d03e6710f03a250dd9058a058a
 ARG TURTLEBOT3_REPO=https://github.com/ROBOTIS-GIT/turtlebot3.git
 ARG TURTLEBOT3_BRANCH=jazzy
 ARG TURTLEBOT3_REF=1f67e8d477df3e91729a03e43a9cd71cc67addfa
@@ -124,11 +121,9 @@ ENV PATH=/usr/local/cuda/bin:${PATH} \
     LD_LIBRARY_PATH=/usr/local/cuda/lib64
 
 # ── ouster-ros (jcfurey fork, pinned commit, with ouster-sdk submodule) ───────
-# Clone the cam-wip branch specifically (its layout nests ouster-ros/ouster-sdk);
-# a full clone keeps the pinned commit reachable, then resync submodules to it.
-RUN git clone --branch cam-wip --recurse-submodules "${OUSTER_ROS_REPO}" src/ouster-ros \
- && git -C src/ouster-ros checkout "${OUSTER_ROS_REF}" \
- && git -C src/ouster-ros submodule sync --recursive \
+# Initialize the SDK only after checking out the pinned driver revision.
+RUN git clone --no-checkout "${OUSTER_ROS_REPO}" src/ouster-ros \
+ && git -C src/ouster-ros checkout --detach "${OUSTER_ROS_REF}" \
  && git -C src/ouster-ros submodule update --init --recursive
 
 # ── TurtleBot3 waffle description (geometry only) ─────────────────────────────

@@ -1,3 +1,4 @@
 [submodule "third_party/ouster_sim_core"]
 	path = third_party/ouster_sim_core
 	url = https://github.com/jcfurey/ouster_sim_core.git
+	branch = integration/ouster-sdk-1.0.1

@@ -2,15 +2,10 @@ repositories:
   gz_sensors_ouster:
     type: git
     url: https://github.com/jcfurey/gz_sensors_ouster.git
-    version: main
-  # ouster-ros carries an in-tree ouster-sdk submodule at v0.16.2+.
-  # The apt ros-<distro>-ouster-ros lags (currently 0.14.1) and exposes an
-  # older PacketWriter API that gz_sensors_ouster no longer targets.
-  # Pinned to an exact commit for reproducibility; bump to the new tip SHA
-  # of jcfurey/ouster-ros@cam-wip when intentionally moving forward
-  # (also update the matching pin in ci.yaml, Dockerfile, and
-  # .claude/hooks/session-start.sh).
+    version: integration/ouster-sdk-1.0.1
+  # This cam-wip revision pins SDK 1.0.1. Import recursively to fetch
+  # both the driver's SDK and the plugin's simulation core.
   ouster-ros:
     type: git
     url: https://github.com/jcfurey/ouster-ros.git
-    version: 57be1cac6ad617d5a759160b7f98fd1c154e075d
+    version: 10d706deee41d7d03e6710f03a250dd9058a058a

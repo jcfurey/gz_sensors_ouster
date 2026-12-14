@@ -3,7 +3,7 @@ name: CI
 on:
   workflow_dispatch:
   push:
-    branches: [main, develop, cam_wip, 'claude/**']
+    branches: [main, develop, cam_wip, 'integration/**', 'claude/**']
   pull_request:
 
 permissions:
@@ -34,64 +34,71 @@ jobs:
         run: test -f .clang-format
 
   build:
-    # One build per supported ROS distro. The package is version-agnostic
-    # (see CMakeLists: find_package(gz-sim) via the gz_*_vendor shims), so each
-    # distro exercises a different Gazebo: Jazzy→Harmonic (gz 8),
-    # Kilted→Ionic (gz 9), Lyrical→Jetty (gz 10). All build the CPU fallback
-    # (no GPU in CI). fail-fast is off so one distro's failure doesn't cancel
-    # the others; Lyrical is advisory (continue-on-error) because it and its
-    # upstream deps are brand new — flip it to required once the ecosystem on
-    # that distro has settled.
-    name: Build + test (${{ matrix.ros_distro }})
+    # Exercise both SDK APIs with the CPU backend on Harmonic, Ionic and Jetty.
+    # Each ouster-ros revision pins its own SDK and sensor recordings.
+    name: Build + test (${{ matrix.ros_distro }}, SDK ${{ matrix.sdk.version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         ros_distro: [jazzy, kilted, lyrical]
+        sdk:
+          - version: '1.0.1'
+            primary: true
+            ros_ref: 10d706deee41d7d03e6710f03a250dd9058a058a
+          - version: '0.16.2'
+            ros_ref: 57be1cac6ad617d5a759160b7f98fd1c154e075d
     continue-on-error: ${{ matrix.ros_distro == 'lyrical' }}
     container:
       image: osrf/ros:${{ matrix.ros_distro }}-desktop
     env:
-      # ouster-ros source is pinned to jcfurey/ouster-ros (workspace fork)
-      # because it carries an in-tree ouster-sdk submodule at v0.16.2+. The
-      # apt package ros-${ROS_DISTRO}-ouster-ros lags (currently 0.14.1) and
-      # exposes an older PacketWriter::set_block signature that the plugin
-      # source no longer targets.
-      #
-      # OUSTER_ROS_REF is pinned to an exact commit (not the floating `cam-wip`
-      # branch) for reproducibility: a force-push to cam-wip can no longer change
-      # what CI builds, and a dropped commit fails the checkout loudly instead
-      # of silently building different source. To intentionally move forward,
-      # bump this to the new tip SHA of jcfurey/ouster-ros@cam-wip.
-      OUSTER_ROS_REPO: https://github.com/jcfurey/ouster-ros.git
-      OUSTER_ROS_REF: 57be1cac6ad617d5a759160b7f98fd1c154e075d
+      OUSTER_SDK_VERSION: ${{ matrix.sdk.version }}
     steps:
+      - name: Install checkout and manifest tools
+        run: apt-get update -qq && apt-get install -y -qq git python3-yaml
+        env:
+          DEBIAN_FRONTEND: noninteractive
+
       - uses: actions/checkout@v4
         with:
           path: src/gz_sensors_ouster
           submodules: recursive
 
-      - name: Clone ouster-ros (jcfurey fork, pinned commit)
+      - name: Check standalone installs use the primary driver revision
+        if: matrix.sdk.primary
+        working-directory: src/gz_sensors_ouster
+        env:
+          OUSTER_ROS_REF: ${{ matrix.sdk.ros_ref }}
         run: |
-          # Clone the cam-wip branch specifically — NOT the fork's default branch
-          # (master), which has a different repo layout (a root-level ouster-sdk
-          # submodule). Cloning master and checking out a cam-wip commit leaves
-          # master's stale ouster-sdk/ tree beside cam-wip's nested
-          # ouster-ros/ouster-sdk/, giving the workspace two `sophus` packages
-          # and aborting colcon before anything builds.
-          #
-          # A full (non-shallow) clone of cam-wip keeps the pinned commit reachable
-          # even after the branch advances; we then check it out exactly and
-          # resync submodules to that commit's gitlink (sync handles a submodule
-          # URL/path change between the branch tip and the pinned commit).
-          git clone --branch cam-wip --recurse-submodules "${OUSTER_ROS_REPO}" src/ouster-ros
-          git -C src/ouster-ros checkout "${OUSTER_ROS_REF}"
-          git -C src/ouster-ros submodule sync --recursive
-          git -C src/ouster-ros submodule update --init --recursive
+          python3 - <<'PY'
+          import os
+          import yaml
+          with open('gz_sensors_ouster.repos') as manifest:
+              driver = yaml.safe_load(manifest)['repositories']['ouster-ros']
+          if driver['version'] != os.environ['OUSTER_ROS_REF']:
+              raise SystemExit('Update the ouster-ros pin in gz_sensors_ouster.repos')
+          PY
+          grep -Fx "ARG OUSTER_ROS_REF=$OUSTER_ROS_REF" Dockerfile
+          grep -Fx "OUSTER_ROS_REF=$OUSTER_ROS_REF" .claude/hooks/session-start.sh
+
+      # Check out the pinned driver directly. The default branch has a
+      # different layout and would leave a second SDK tree in the workspace.
+      - name: Check out the driver and its pinned SDK
+        uses: actions/checkout@v4
+        with:
+          repository: jcfurey/ouster-ros
+          ref: ${{ matrix.sdk.ros_ref }}
+          path: src/ouster-ros
+          submodules: recursive
+
+      - name: Verify the SDK and sensor recordings
+        run: |
+          sdk=src/ouster-ros/ouster-ros/ouster-sdk
+          grep -Fx "__cpp_version__ = '${OUSTER_SDK_VERSION}'" "$sdk/VERSION"
+          test -d "$sdk/tests/pcaps"
 
       - name: Install gz_sensors_ouster-only apt deps
         run: |
-          apt-get update -qq
           apt-get install -y -qq \
             ros-${ROS_DISTRO}-gz-sim-vendor \
             ros-${ROS_DISTRO}-gz-rendering-vendor \
@@ -112,22 +119,9 @@ jobs:
         shell: bash
         run: |
           source /opt/ros/${ROS_DISTRO}/setup.bash
-          # -DBUILD_TESTING=ON is required: the gz_sensors_ouster test targets
-          # are guarded by if(BUILD_TESTING) and the workspace colcon_defaults
-          # set it OFF, so without this the test job below silently runs zero
-          # tests and "passes". Keep it here so the Test step has something to
-          # execute.
-          #
-          # The recursive ouster-ros clone carries the Ouster SDK's physical-
-          # sensor pcaps; when present, also build the ouster_sim_core
-          # real-capture wire conformance test against them.
-          sdk_tests="$PWD/src/ouster-ros/ouster-ros/ouster-sdk/tests"
-          capture_args=()
-          if [ -d "$sdk_tests/pcaps" ]; then
-            capture_args=("-DOUSTER_SIM_CORE_SDK_TEST_DATA_DIR=$sdk_tests")
-          fi
+          # Override colcon_defaults and require wire conformance in every job.
           colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
-            "${capture_args[@]}"
+            -DOUSTER_SIM_CORE_SDK_TEST_DATA_DIR="$PWD/src/ouster-ros/ouster-ros/ouster-sdk/tests"
 
       - name: Test
         shell: bash
@@ -137,18 +131,17 @@ jobs:
           colcon test --packages-select gz_sensors_ouster --event-handlers console_direct+
           colcon test-result --verbose --all
 
-          # Guard against the silent-zero-tests regression: assert the summary
-          # reports at least one test. `colcon test-result` prints a final
-          # "Summary: N test(s), ..." line; if N is 0 (or absent), the test
-          # wiring is broken and we must fail rather than report a green no-op.
-          summary="$(colcon test-result --all | grep -E '^Summary:' || true)"
-          echo "test-result ${summary:-<no summary>}"
-          n="$(printf '%s' "$summary" | grep -oE '[0-9]+ test' | grep -oE '[0-9]+' | head -1)"
-          if [ -z "$n" ] || [ "$n" -eq 0 ]; then
-            echo "::error::No tests were executed — BUILD_TESTING wiring is broken."
-            exit 1
-          fi
-          echo "Executed $n test(s)."
+          # Other tests can pass even if the capture suite was never built.
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+          results = Path('build/gz_sensors_ouster/test_results/gz_sensors_ouster')
+          report = results / 'test_shared_real_capture_conformance.gtest.xml'
+          cases = ElementTree.parse(report).findall('.//testcase')
+          if not cases or any(case.get('result') != 'completed' for case in cases):
+              raise SystemExit('Missing or skipped real-capture conformance tests')
+          print(f'Ran {len(cases)} real-capture conformance tests.')
+          PY
 
   # ── Quality gates ────────────────────────────────────────────────────────────
   # Mirrors what gazebo-tooling/action-gz-ci runs on upstream gazebosim/gz-sensors:
@@ -302,6 +295,13 @@ jobs:
     container:
       image: intel/oneapi-basekit:2024.2.1-0-devel-ubuntu22.04
     steps:
+      - name: Ensure Git is available for the simulation core checkout
+        run: |
+          if ! command -v git >/dev/null; then
+            apt-get update -qq && apt-get install -y -qq git
+          fi
+        env:
+          DEBIAN_FRONTEND: noninteractive
       - uses: actions/checkout@v4
         with:
           submodules: recursive

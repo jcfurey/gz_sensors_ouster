@@ -4,8 +4,7 @@
 #
 # Mirrors .github/workflows/ci.yaml (jazzy job) and the Dockerfile:
 #   - ROS 2 Jazzy + colcon + rosdep + gz_*_vendor packages (apt)
-#   - ouster-ros from the jcfurey fork at a pinned commit (source dep; the
-#     apt ros-jazzy-ouster-ros lags and exposes an older PacketWriter API)
+#   - ouster-ros from the jcfurey fork with its pinned SDK submodule
 #   - colcon workspace at ~/ros2_ws with this repo symlinked in
 #   - cpplint/cppcheck so the CI lint gates can be run locally
 #
@@ -30,9 +29,9 @@ ROS_DISTRO=jazzy
 WS="$HOME/ros2_ws"
 REPO_DIR="${CLAUDE_PROJECT_DIR:-$(pwd)}"
 
-# Same pin as ci.yaml / Dockerfile — bump all three together.
+# Same SDK 1.0.1 driver pin as gz_sensors_ouster.repos, Dockerfile and CI.
 OUSTER_ROS_REPO=https://github.com/jcfurey/ouster-ros.git
-OUSTER_ROS_REF=57be1cac6ad617d5a759160b7f98fd1c154e075d
+OUSTER_ROS_REF=10d706deee41d7d03e6710f03a250dd9058a058a
 
 export DEBIAN_FRONTEND=noninteractive
 
@@ -97,11 +96,9 @@ provision() {
   # ── workspace: pinned ouster-ros + this repo (symlink) ──────────────────
   mkdir -p "$WS/src"
   if [ ! -d "$WS/src/ouster-ros/.git" ]; then
-    # Clone the cam-wip branch specifically (master has a different layout that
-    # leaves a duplicate sophus package in the workspace — see ci.yaml).
-    git clone --branch cam-wip --recurse-submodules "$OUSTER_ROS_REPO" "$WS/src/ouster-ros"
-    git -C "$WS/src/ouster-ros" checkout "$OUSTER_ROS_REF"
-    git -C "$WS/src/ouster-ros" submodule sync --recursive
+    # Only populate the SDK tree belonging to the pinned driver.
+    git clone --no-checkout "$OUSTER_ROS_REPO" "$WS/src/ouster-ros"
+    git -C "$WS/src/ouster-ros" checkout --detach "$OUSTER_ROS_REF"
     git -C "$WS/src/ouster-ros" submodule update --init --recursive
   fi
   git -C "$REPO_DIR" submodule update --init --recursive

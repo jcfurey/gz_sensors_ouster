@@ -235,12 +235,9 @@ if(NOT GZ_GPU_OUSTER_ENABLE_CUDA AND NOT GZ_GPU_OUSTER_ENABLE_HIP AND NOT GZ_GPU
 endif()
 
 # ── Ouster SDK headers ────────────────────────────────────────────────────────
-# Headers (<ouster/types.h>, <ouster/metadata.h>, <ouster/impl/packet_writer.h>)
-# are propagated by ament_target_dependencies(ouster_ros) below — upstream
-# ouster_ros installs ouster-sdk/ouster_client/include/ouster to its install
-# prefix and re-exports it via ament_export_include_directories(include). No
-# explicit path manipulation needed; works against either an apt-installed
-# ros-${ROS_DISTRO}-ouster-ros or a workspace colcon build of the submodule.
+# ouster_ros exports the SDK headers and libraries it was built against.
+# Use those exports for both SDK layouts (ouster_core in 1.0.1 and
+# ouster_client in 0.16.2) so the plugin and driver use the same SDK.
 
 # OpenMP (optional): parallelise CPU-side bilinear resampling for high-density
 # sensors.  Falls back to single-threaded if not found.

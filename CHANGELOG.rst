@@ -131,9 +131,10 @@ Changes since 1.0.0, the state of ``main`` on 2026-06-18.
   ``OFF`` skips the toolchain probe, and CUDA builds a portable architecture list unless one is
   set.
 * [BUGFIX]: backend headers install next to the public header, so its quoted includes resolve.
-* CI runs on ``cam_wip`` and ``claude/**`` pushes, builds the core's real-capture conformance,
-  and passes its cpplint, cppcheck, doxygen and GPU smoke-build gates.
-* ``ouster-ros`` is pinned to the jcfurey cam-wip commit 57be1ca.
+* Run CI on integration branch pushes. Exercise both SDK 1.0.1 and 0.16.2
+  with real sensor captures on Jazzy, Kilted and Lyrical.
+* Track the SDK 1.0.1 integration branch of ``ouster_sim_core`` and use
+  ``ouster-ros`` commit 10d706d by default for standalone installs.
 * [BUGFIX]: the Zenoh packet tests prove the data path before they measure it. The backpressure
   test failed every run, and the burst test about 1% of runs.
 * [BUGFIX]: five tests that could not fail now can: bilinear averaging uses distinct values and
