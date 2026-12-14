@@ -22,14 +22,11 @@
 #include <rclcpp/rclcpp.hpp>
 
 #include "gz_gpu_ouster_lidar/gz_gpu_ouster_lidar_system.hpp"
+#include "ros_interface.hpp"
 
 namespace gz_gpu_ouster_lidar {
 
-// The plugin default-constructs an rclcpp::executors::SingleThreadedExecutor
-// member, which provisions its wait-set guard condition off the default
-// rclcpp context — that requires rclcpp::init(). Configure once for the
-// suite and shut down on tear-down so each TEST gets a live context without
-// repeatedly initialising rcl.
+// Share the ROS context across the interface lifecycle checks.
 class LifecycleEnv : public ::testing::Environment
 {
 public:
@@ -68,6 +65,18 @@ TEST(Lifecycle, RepeatedConstructDestruct)
         (void)plugin;
     }
     SUCCEED();
+}
+
+TEST(Lifecycle, ImmediateShutdownOfConfiguredInterface)
+{
+    RosInterfaceConfig config;
+    config.sensor_name = "/ouster_shutdown_test";
+    for (int i = 0; i < 16; ++i) {
+        RosInterface ros;
+        ros.init(config, {});
+        ros.shutdown();
+        ros.shutdown();
+    }
 }
 
 }  // namespace gz_gpu_ouster_lidar

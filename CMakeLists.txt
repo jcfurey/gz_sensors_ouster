@@ -504,8 +504,9 @@ if(BUILD_TESTING)
 
   # Test: plugin lifecycle smoke (links against the full plugin .so so a
   # Gazebo schema bump that breaks the vtable surfaces at test build time)
-  ament_add_gtest(test_lifecycle test/test_lifecycle.cpp)
+  ament_add_gtest(test_lifecycle test/test_lifecycle.cpp TIMEOUT 30)
   target_link_libraries(test_lifecycle ${PROJECT_NAME})
+  target_include_directories(test_lifecycle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
   # Python structural tests (CI-safe: no simulation, no display, no GPU needed)
   ament_add_pytest_test(test_worlds test/test_worlds.py)

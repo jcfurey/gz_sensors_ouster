@@ -128,7 +128,7 @@ private:
     // (gz::plugin::Loader::Instantiate) — before any rclcpp::init() — and
     // crash with "failed to create guard condition: context is null".
     std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
-    std::thread spin_thread_;
+    std::jthread spin_thread_;
 
     rclcpp::Publisher<ouster_sensor_msgs::msg::PacketMsg>::SharedPtr pkt_pub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr meta_pub_;

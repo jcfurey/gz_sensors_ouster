@@ -28,10 +28,9 @@ RosInterface::~RosInterface()
 
 void RosInterface::shutdown()
 {
-    if (executor_) {
-        executor_->cancel();
-    }
     if (spin_thread_.joinable()) {
+        spin_thread_.request_stop();
+        executor_->cancel();
         spin_thread_.join();
     }
 }
@@ -282,8 +281,13 @@ void RosInterface::init(const RosInterfaceConfig & cfg,
     // Without this, rmw_zenoh_cpp never processes incoming control messages
     // and publish() calls go undelivered even when subscribers exist.
     executor_->add_node(node_);
-    spin_thread_ = std::thread([this]() {
-        executor_->spin();
+    spin_thread_ = std::jthread([this](std::stop_token stop) {
+        // cancel() wakes a current wait. A cancellation just before entry
+        // into spin_once can be lost, so bound that wait and check the
+        // persistent stop request before starting another one.
+        while (!stop.stop_requested() && rclcpp::ok()) {
+            executor_->spin_once(std::chrono::milliseconds(50));
+        }
     });
 
     // Metadata publishing happens in publishMetadataIfNeeded() (driven from
