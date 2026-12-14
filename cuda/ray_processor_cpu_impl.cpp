@@ -50,23 +50,17 @@ void processCpu(
             // range window (Jin et al., IET Radar Sonar Navig. 14, 2020).
             // Minimal signal: a false alarm is by construction at the noise
             // floor.
+            uint32_t false_mm = 0u;
             if (has_noise && p.false_alarm_rate > 0.f &&
                 uni(rng) < p.false_alarm_rate) {
-                const float d_fa = rpmath::quantizeRange(
+                false_mm = rpmath::packetRangeMm(
                     p.min_range + uni(rng) *
                         std::max(p.max_range - p.min_range, 0.0f),
-                    p.range_resolution);
-                range_out[idx] =
-                    static_cast<uint32_t>(d_fa * rpmath::kRangeToMm);
-                signal_out[idx] = 1u;
-                reflectivity_out[idx] =
-                    static_cast<uint8_t>(p.base_reflectivity);
-                nearir_out[idx] = 0u;
-                return;
+                    p.range_resolution, p.min_range, p.max_range);
             }
-            range_out[idx] = 0u;
-            signal_out[idx] = 0u;
-            reflectivity_out[idx] = 0u;
+            range_out[idx] = false_mm;
+            signal_out[idx] = false_mm ? 1u : 0u;
+            reflectivity_out[idx] = false_mm ? static_cast<uint8_t>(p.base_reflectivity) : 0u;
             nearir_out[idx] = 0u;
             return;
         }
@@ -124,15 +118,15 @@ void processCpu(
             d = std::max(d + norm(rng) * sigma, 0.0f);
         }
 
-        d = rpmath::quantizeRange(d, p.range_resolution);
-        if (d < p.min_range || d >= p.max_range) {
-            range_out[idx] = 0u;
+        const auto range_mm = rpmath::packetRangeMm(d, p.range_resolution, p.min_range, p.max_range);
+        range_out[idx] = range_mm;
+        if (range_mm == 0u) {
             signal_out[idx] = 0u;
             reflectivity_out[idx] = 0u;
             nearir_out[idx] = 0u;
             return;
         }
-        range_out[idx] = static_cast<uint32_t>(d * rpmath::kRangeToMm);
+        if (p.range_resolution > 0.0f) d = static_cast<float>(range_mm) / rpmath::kRangeToMm;
 
         // Signal: the product's measured response, or 1/r², with shot noise
         const float intensity = ouster_sim_core::opticalValueOrDefault(retro_host, idx, 1.0f);

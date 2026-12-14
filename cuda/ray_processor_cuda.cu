@@ -226,22 +226,17 @@ __global__ void rayProcessKernel(
         // Solar-background false alarm: a no-return pixel may invent a
         // spurious point uniformly over the range window (see the CPU
         // reference in ray_processor_cpu_impl.cpp for the rationale).
+        uint32_t false_mm = 0u;
         if (false_alarm_rate > 0.f && rand_states != nullptr &&
             curand_uniform(&rand_states[idx]) < false_alarm_rate) {
-            const float d_fa = rpmath::quantizeRange(
+            false_mm = rpmath::packetRangeMm(
                 min_range + curand_uniform(&rand_states[idx]) *
                     fmaxf(max_range - min_range, 0.0f),
-                range_resolution);
-            range_out[idx]  =
-                static_cast<uint32_t>(d_fa * rpmath::kRangeToMm);
-            signal_out[idx] = 1u;
-            refl_out[idx]   = static_cast<uint8_t>(base_reflectivity);
-            nearir_out[idx] = 0u;
-            return;
+                range_resolution, min_range, max_range);
         }
-        range_out[idx]  = 0u;
-        signal_out[idx] = 0u;
-        refl_out[idx]   = 0u;
+        range_out[idx] = false_mm;
+        signal_out[idx] = false_mm ? 1u : 0u;
+        refl_out[idx] = false_mm ? static_cast<uint8_t>(base_reflectivity) : 0u;
         nearir_out[idx] = 0u;
         return;
     }
@@ -302,16 +297,15 @@ __global__ void rayProcessKernel(
         d = fmaxf(d + curand_normal(rs) * sigma, 0.f);
     }
 
-    d = rpmath::quantizeRange(d, range_resolution);
-    if (d < min_range || d >= max_range) {
-        range_out[idx]  = 0u;
+    const auto range_mm = rpmath::packetRangeMm(d, range_resolution, min_range, max_range);
+    range_out[idx] = range_mm;
+    if (range_mm == 0u) {
         signal_out[idx] = 0u;
-        refl_out[idx]   = 0u;
+        refl_out[idx] = 0u;
         nearir_out[idx] = 0u;
         return;
     }
-    // Range in millimetres
-    range_out[idx] = static_cast<uint32_t>(d * rpmath::kRangeToMm);
+    if (range_resolution > 0.0f) d = static_cast<float>(range_mm) / rpmath::kRangeToMm;
 
     // ── Signal: measured response or 1/r² model, with shot noise ────────────
     const float intensity = ouster_sim_core::opticalValueOrDefault(retro, idx, 1.0f);

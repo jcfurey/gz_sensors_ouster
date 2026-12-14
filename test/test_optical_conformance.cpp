@@ -9,6 +9,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace gz_gpu_ouster_lidar {
 namespace {
@@ -79,6 +80,71 @@ TEST_P(OpticalConformance, ProductionBackendMatchesSharedNoiselessContract)
     EXPECT_EQ(signal, 0u);
     EXPECT_EQ(reflectivity, 0u);
     EXPECT_EQ(nearir, 0u);
+}
+
+TEST_P(OpticalConformance, PacketRangesMatchReferenceOnEveryProductGrid)
+{
+    const auto processor = makeProcessor(GetParam());
+    if (!processor) GTEST_SKIP() << GetParam() << " is unavailable on this build/device";
+
+    RayProcessParams params{};
+    params.H = 1;
+    params.W = 4096;
+    params.min_range = .8f;
+    params.max_range = 120;
+    std::vector<float> depth(params.W);
+    std::vector<uint32_t> range(params.W);
+    std::vector<uint16_t> signal(params.W), nearir(params.W);
+    std::vector<uint8_t> reflectivity(params.W);
+    // Include 1.017 m, a Gen1 bin that loses 1 mm if converted through
+    // float metres, and the float neighbours of many 8 mm half-steps.
+    for (int i = 0; i < params.W; ++i) depth[i] = (900 + i) / 1000.f;
+    for (int step : {1, 3, 8}) {
+        params.range_resolution = step / 1000.f;
+        processor->processDepth(depth.data(), nullptr, range.data(), signal.data(),
+                                reflectivity.data(), nearir.data(), params);
+        ouster_sim_core::OpticalChannelModelConfig config;
+        config.range_resolution_m = step / 1000.0;
+        config.minimum_range_m = .8;
+        config.maximum_range_m = 120;
+        const ouster_sim_core::OpticalChannelModel reference(config);
+        ouster_sim_core::NormalizedOpticalReturn hit;
+        hit.geometric_hit = true;
+        hit.return_kind = ouster_sim_core::OpticalReturnKind::kSurface;
+        for (int i = 0; i < params.W; ++i) {
+            hit.path_length_m = hit.reported_range_m = depth[i];
+            ASSERT_EQ(range[i], reference.process(hit, {}).range_mm)
+                << "depth " << depth[i] << " m, step " << step << " mm";
+        }
+    }
+}
+
+TEST_P(OpticalConformance, RejectsFalseAlarmsRoundedOutsideTheRangeWindow)
+{
+    const auto processor = makeProcessor(GetParam());
+    if (!processor) GTEST_SKIP() << GetParam() << " is unavailable on this build/device";
+    RayProcessParams params{};
+    params.H = params.W = 1;
+    params.base_reflectivity = 50;
+    params.range_resolution = .008f;
+    params.false_alarm_rate = 1;
+    const float miss = std::numeric_limits<float>::infinity();
+    uint32_t range;
+    uint16_t signal, nearir;
+    uint8_t reflectivity;
+    const auto check = [&](float low, float high, uint32_t expected) {
+        params.min_range = low;
+        params.max_range = high;
+        processor->processDepth(&miss, nullptr, &range, &signal, &reflectivity, &nearir, params);
+        EXPECT_EQ(range, expected);
+        EXPECT_EQ(signal, expected ? 1u : 0u);
+        EXPECT_EQ(reflectivity, expected ? 50u : 0u);
+        EXPECT_EQ(nearir, 0u);
+    };
+    // Every possible random draw in each interval maps to the same bin.
+    check(.800f, .801f, 800u);
+    check(.8001f, .801f, 0u);
+    check(.999f, 1.0f, 0u);
 }
 
 TEST_P(OpticalConformance, ProductionBackendMatchesMeasuredSignalResponse)

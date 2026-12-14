@@ -81,6 +81,7 @@ GZ_OUSTER_HD inline float fmin_(float a, float b) { return a < b ? a : b; }
 GZ_OUSTER_HD inline float fmax_(float a, float b) { return a > b ? a : b; }
 
 #if defined(SYCL_LANGUAGE_VERSION)
+GZ_OUSTER_HD inline float fma_(float a, float b, float c) { return sycl::fma(a, b, c); }
 GZ_OUSTER_HD inline float sqrt_(float x)     { return sycl::sqrt(x); }
 GZ_OUSTER_HD inline float cbrt_(float x)     { return sycl::cbrt(x); }
 GZ_OUSTER_HD inline float log2_(float x)     { return sycl::log2(x); }
@@ -95,6 +96,7 @@ GZ_OUSTER_HD inline float nextafter_(float x, float y) { return sycl::nextafter(
 GZ_OUSTER_HD inline float fabs_(float x)     { return sycl::fabs(x); }
 GZ_OUSTER_HD inline bool  isfinite_(float x) { return sycl::isfinite(x); }
 #else
+GZ_OUSTER_HD inline float fma_(float a, float b, float c) { return std::fma(a, b, c); }
 GZ_OUSTER_HD inline float sqrt_(float x)     { return std::sqrt(x); }
 GZ_OUSTER_HD inline float cbrt_(float x)     { return std::cbrt(x); }
 GZ_OUSTER_HD inline float log2_(float x)     { return std::log2(x); }
@@ -354,12 +356,27 @@ GZ_OUSTER_HD inline float dropoutProbability(float d, float retro_val,
     return 1.0f - random_keep * calibrated_keep;
 }
 
-/// Quantise a range to the active Ouster UDP/product resolution. A zero step
-/// keeps the legacy exact-depth test/debug path unchanged.
-GZ_OUSTER_HD inline float quantizeRange(float d, float resolution)
+/// Quantize once in packet units. Converting a snapped distance back through
+/// float metres and truncating loses a millimetre on some Gen1 (3 mm) bins.
+/// Both real hits and false alarms must pass the range gate after rounding.
+GZ_OUSTER_HD inline uint32_t packetRangeMm(float d, float resolution,
+                                          float minimum, float maximum)
 {
-    if (resolution <= 0.0f) return d;
-    return gzm::floor_(d / resolution + 0.5f) * resolution;
+    float mm = d * kRangeToMm;
+    if (resolution > 0.0f) {
+        const float step = resolution * kRangeToMm;
+        const float bin = gzm::floor_(mm / step);
+        // Compare with the exact midpoint before rounding d * 1000. This
+        // also handles floats immediately below a half-step on 8 mm profiles.
+        const float halfway = (bin + 0.5f) * step;
+        const bool up = gzm::fma_(d, kRangeToMm, -halfway) >= 0.0f;
+        mm = gzm::floor_((bin + (up ? 1.0f : 0.0f)) * step + 0.5f);
+    }
+    // A zero step retains the unquantized debug path's truncation.
+    if (!(mm >= 1.0f && mm < 4294967296.0f)) return 0u;
+    const auto value = static_cast<uint32_t>(mm);
+    const float metres = static_cast<float>(value) / kRangeToMm;
+    return metres >= minimum && metres < maximum ? value : 0u;
 }
 
 /// Gaussian range-noise σ. Interpolated over range, then scaled by inverse
