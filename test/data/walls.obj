@@ -1,0 +1,15 @@
+# Two named planes with different local origins in one mesh.
+o near_wall
+v -2 -1 -1
+v -2 -1 1
+v -2 1 1
+v -2 1 -1
+f 1 3 2
+f 1 4 3
+o far_wall
+v 2 -1 -1
+v 2 -1 1
+v 2 1 1
+v 2 1 -1
+f 5 6 7
+f 5 7 8

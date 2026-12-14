@@ -31,6 +31,7 @@
 #include <gz/sim/components/World.hh>
 #include <sdf/Box.hh>
 #include <sdf/Geometry.hh>
+#include <sdf/Mesh.hh>
 
 #include "frame_exchange.hpp"
 #include "gz_gpu_ouster_lidar/ray_processor.hpp"
@@ -136,6 +137,24 @@ protected:
     static ::gz::math::Pose3d wallPose(int64_t t_ms)
     {
         return {front(t_ms) + kHalfThickness, 0.0, 0.0, 0.0, 0.0, 0.0};
+    }
+
+    void addMesh(const std::string & name, bool center, const ::gz::math::Pose3d & pose)
+    {
+        ::sdf::Mesh mesh;
+        mesh.SetUri(GZ_TEST_MESH_DIR "/walls.obj");
+        mesh.SetSubmesh(name);
+        mesh.SetCenterSubmesh(center);
+        mesh.SetScale({1.5, 1.0, 1.0});
+        ::sdf::Geometry geometry;
+        geometry.SetType(::sdf::GeometryType::MESH);
+        geometry.SetMeshShape(mesh);
+        const auto visual = ecm_.CreateEntity();
+        ecm_.CreateComponent(visual, components::Visual());
+        ecm_.CreateComponent(visual, components::Name(name));
+        ecm_.CreateComponent(visual, components::ParentEntity(world_));
+        ecm_.CreateComponent(visual, components::Pose(pose));
+        ecm_.CreateComponent(visual, components::Geometry(geometry));
     }
 
     void start(int samples, bool sensor_carries_wall, double sensor_speed = 0.0)
@@ -303,6 +322,21 @@ TEST_F(RaycastMirrorSweep, InterpolatesSensorAtColumnTimesWhenTriggerIsLate)
         const double cosine = std::cos(m * 2.0 * std::numbers::pi / kW);
         EXPECT_NEAR(scan[m], 1000.0 * (wall_x - sensor_x) / cosine, 2.5);
     }
+}
+
+TEST_F(RaycastMirrorSweep, KeepsSubmeshSelectionAndCenteringSeparateForOneUri)
+{
+    addMesh("far_wall", false, {5, 0, 0, 0, 0, 0});
+    addMesh("near_wall", false, {-5, 0, 0, 0, 0, 0});
+    addMesh("far_wall", true, {0, 5, 0, 0, 0, std::numbers::pi / 2});
+    addMesh("missing", false, {4, 0, 0, 0, 0, 0});
+    start(1, false);
+    steps(0, kPeriodMs - 1);
+    const auto scan = scanAt(kPeriodMs);
+    ASSERT_EQ(scan.size(), kW);
+    EXPECT_NEAR(scan[0], 8000, 1);
+    EXPECT_NEAR(scan[kW / 2], 8000, 1);
+    EXPECT_NEAR(scan[3 * kW / 4], 5000, 1);
 }
 
 }  // namespace

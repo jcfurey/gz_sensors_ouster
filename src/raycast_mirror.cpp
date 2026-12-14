@@ -11,7 +11,9 @@
 #include <exception>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -58,22 +60,27 @@ void poseToRT(const ::gz::math::Pose3d & pose, float r[9], float t[3])
     t[2] = static_cast<float>(pose.Pos().Z());
 }
 
-/// Flatten a gz mesh (all TRIANGLES submeshes, scale baked in).
+/// Flatten the requested triangles without mutating MeshManager's shared mesh.
 bool appendGzMesh(const ::gz::common::Mesh & mesh,
-                  const ::gz::math::Vector3d & scale,
+                  const sdf::Mesh & shape,
                   std::vector<float> & verts, std::vector<int> & tris,
                   std::vector<float> & texcoords, bool & has_texcoords)
 {
+    const auto selected = shape.Submesh();
+    const auto & scale = shape.Scale();
     has_texcoords = true;
     for (unsigned int si = 0; si < mesh.SubMeshCount(); ++si) {
         auto sm = mesh.SubMeshByIndex(si).lock();
-        if (!sm) continue;
+        if (!sm || (!selected.empty() && sm->Name() != selected)) continue;
         if (sm->SubMeshPrimitiveType() != ::gz::common::SubMesh::TRIANGLES) {
             continue;
         }
         const int base = static_cast<int>(verts.size()) / 3;
+        const auto center = !selected.empty() && shape.CenterSubmesh()
+            ? (sm->Min() + sm->Max()) * 0.5
+            : ::gz::math::Vector3d::Zero;
         for (unsigned int v = 0; v < sm->VertexCount(); ++v) {
-            const auto & p = sm->Vertex(v);
+            const auto p = sm->Vertex(v) - center;
             verts.push_back(static_cast<float>(p.X() * scale.X()));
             verts.push_back(static_cast<float>(p.Y() * scale.Y()));
             verts.push_back(static_cast<float>(p.Z() * scale.Z()));
@@ -172,7 +179,8 @@ void RaycastMirror::rebuildScene(
 {
     auto scene = std::make_shared<rc::Scene>();
     std::vector<Ref> refs;
-    std::unordered_map<std::string, CachedMesh> mesh_cache;
+    using MeshKey = std::tuple<std::string, std::string, bool, double, double, double>;
+    std::map<MeshKey, CachedMesh> mesh_cache;
     std::unordered_map<std::string, CachedResponseTexture> response_cache;
     int skipped = 0;
     int response_instances = 0;
@@ -234,10 +242,8 @@ void RaycastMirror::rebuildScene(
                     const std::string resolved = ::gz::sim::asFullPath(
                         shape->Uri(), shape->FilePath());
                     const auto & scale = shape->Scale();
-                    const std::string key = resolved + "|" +
-                        std::to_string(scale.X()) + "," +
-                        std::to_string(scale.Y()) + "," +
-                        std::to_string(scale.Z());
+                    const MeshKey key{resolved, shape->Submesh(), shape->CenterSubmesh(),
+                                      scale.X(), scale.Y(), scale.Z()};
                     auto it = mesh_cache.find(key);
                     if (it == mesh_cache.end()) {
                         const ::gz::common::Mesh * gz_mesh =
@@ -254,8 +260,11 @@ void RaycastMirror::rebuildScene(
                         std::vector<int> tris;
                         std::vector<float> texcoords;
                         bool mesh_has_texcoords = false;
-                        if (!appendGzMesh(*gz_mesh, scale, verts, tris,
+                        if (!appendGzMesh(*gz_mesh, *shape, verts, tris,
                                          texcoords, mesh_has_texcoords)) {
+                            RCLCPP_WARN(kLogger,
+                                "raycast: no triangles for submesh '%s' in '%s', skipping visual",
+                                shape->Submesh().c_str(), resolved.c_str());
                             ++skipped;
                             return true;
                         }

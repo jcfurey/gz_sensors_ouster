@@ -456,6 +456,8 @@ if(BUILD_TESTING)
     gz_gpu_ouster_lidar_cuda gz-sim::gz-sim gz-common::graphics)
   target_include_directories(test_raycast_mirror PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(test_raycast_mirror PRIVATE
+    GZ_TEST_MESH_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
 
   # Test: scan-frame triple buffer (header-only, no deps beyond the STL)
   ament_add_gtest(test_frame_exchange test/test_frame_exchange.cpp)
