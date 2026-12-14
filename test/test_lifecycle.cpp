@@ -1,28 +1,21 @@
 // Copyright 2026 John C. Furey
 // SPDX-License-Identifier: Apache-2.0
 //
-// Smoke tests for the plugin's class lifecycle. Does NOT spin a Gazebo
-// world — ISystemConfigure/PostUpdate touch types that require a live
-// EventManager + EntityComponentManager which we can't trivially mock.
-// The intent is:
-//
-//   1. Construct a default-initialised plugin and immediately destruct it.
-//      This catches member-init regressions where the destructor walks
-//      pointers/threads that Configure() was supposed to set up.
-//
-//   2. Repeat the construct/destruct cycle many times to exercise any
-//      state that survives instances (static initialisers, plugin
-//      registration tables).
-//
-// If Gazebo's gz-sim8 schema changes such that the plugin's vtable can't
-// link, this test will fail to *build*, which is itself useful coverage.
+// Exercise the plugin lifecycle, ROS executor and model-scoped sensor
+// selection without launching a Gazebo server or a rendering engine.
 
 #include <gtest/gtest.h>
 
 #include <rclcpp/rclcpp.hpp>
 
 #include "gz_gpu_ouster_lidar/gz_gpu_ouster_lidar_system.hpp"
+#include "imu_lookup.hpp"
 #include "ros_interface.hpp"
+
+#include <gz/sim/components/Model.hh>
+#include <gz/sim/components/ParentEntity.hh>
+#include <gz/sim/components/Sensor.hh>
+#include <gz/sim/components/World.hh>
 
 namespace gz_gpu_ouster_lidar {
 
@@ -76,6 +69,45 @@ TEST(Lifecycle, ImmediateShutdownOfConfiguredInterface)
         ros.init(config, {});
         ros.shutdown();
         ros.shutdown();
+    }
+}
+
+TEST(Lifecycle, ImuSelectionChecksComponentAndOwningModel)
+{
+    namespace sim = ::gz::sim;
+    namespace components = sim::components;
+    sim::EntityComponentManager ecm;
+    const auto world = ecm.CreateEntity();
+    ecm.CreateComponent(world, components::World());
+    auto makeModel = [&]() {
+        const auto model = ecm.CreateEntity();
+        ecm.CreateComponent(model, components::Model());
+        ecm.CreateComponent(model, components::ParentEntity(world));
+        return model;
+    };
+    auto makeSensor = [&](sim::Entity model, const std::string & name, bool imu) {
+        const auto sensor = ecm.CreateEntity();
+        ecm.CreateComponent(sensor, components::ParentEntity(model));
+        ecm.CreateComponent(sensor, components::Name(name));
+        ecm.CreateComponent(sensor, components::Sensor());
+        if (imu) ecm.CreateComponent(sensor, components::Imu());
+        return sensor;
+    };
+    const auto red = makeModel();
+    const auto blue = makeModel();
+    const auto red_imu = makeSensor(red, "lidar0_imu", true);
+    makeSensor(blue, "imu_camera", false);
+    EXPECT_TRUE(imuCandidates(ecm, blue, "auto").empty());
+    EXPECT_TRUE(imuCandidates(ecm, blue, "imu_camera").empty());
+    EXPECT_TRUE(imuCandidates(ecm, blue, "lidar0_imu").empty());
+    const auto blue_imu = makeSensor(blue, "lidar0_imu", true);
+    for (const auto & requested : {"auto", "lidar0_imu"}) {
+        const auto a = imuCandidates(ecm, red, requested);
+        const auto b = imuCandidates(ecm, blue, requested);
+        ASSERT_EQ(a.size(), 1u);
+        ASSERT_EQ(b.size(), 1u);
+        EXPECT_EQ(a.front().second, red_imu);
+        EXPECT_EQ(b.front().second, blue_imu);
     }
 }
 

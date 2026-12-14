@@ -12,6 +12,7 @@
 #include "gz_gpu_ouster_lidar/ray_processor.hpp"
 #include "backend.hpp"        // noiseEnabled() — pulled in via cuda/ includes
 #include "frame_exchange.hpp"
+#include "imu_lookup.hpp"
 #include "imu_sampler.hpp"
 #include "lidar_common.hpp"
 #include "lidar_rate.hpp"
@@ -954,60 +955,29 @@ void GzGpuOusterLidarSystem::PostUpdate(
     if (imu_enabled_ && !imu_entity_found_) {
         const bool auto_detect = (imu_name_ == "auto");
 
-        // Scope auto-detect to the LiDAR's top-level model so a sibling
-        // model's IMU (or a sensor named "gimbal_imu") cannot silently bind.
-        ::gz::sim::Entity lidar_model = ::gz::sim::kNullEntity;
-        if (auto_detect) {
-            lidar_model = ::gz::sim::topLevelModel(sensor_entity_, ecm);
-        }
-
-        std::vector<std::pair<std::string, ::gz::sim::Entity>> candidates;
-        ecm.Each<::gz::sim::components::Name, ::gz::sim::components::Sensor>(
-            [&](const ::gz::sim::Entity & ent,
-                const ::gz::sim::components::Name * name,
-                const ::gz::sim::components::Sensor *) -> bool {
-                const auto & n = name->Data();
-                if (auto_detect) {
-                    const bool name_match =
-                        (n.find("imu") != std::string::npos ||
-                         n.find("IMU") != std::string::npos);
-                    if (!name_match) return true;
-                    if (lidar_model != ::gz::sim::kNullEntity) {
-                        const auto cand_model =
-                            ::gz::sim::topLevelModel(ent, ecm);
-                        if (cand_model != lidar_model) return true;
-                    }
-                } else if (n != imu_name_) {
-                    return true;
-                }
-                candidates.emplace_back(n, ent);
-                return true;
-            });
+        const auto candidates = imuCandidates(ecm, sensor_entity_, imu_name_);
 
         if (!candidates.empty()) {
-            if (auto_detect && candidates.size() > 1) {
+            if (candidates.size() > 1) {
                 std::string names;
                 for (const auto & c : candidates) {
                     names += " "; names += c.first;
                 }
                 RCLCPP_WARN(kLogger,
-                    "IMU auto-detect found %zu candidates; picking '%s'."
+                    "IMU lookup found %zu candidates on this model. Picking '%s'."
                     " Candidates:%s",
                     candidates.size(), candidates.front().first.c_str(),
                     names.c_str());
             }
             imu_entity_       = candidates.front().second;
             imu_entity_found_ = true;
-            imu_name_         = candidates.front().first;
             RCLCPP_INFO(kLogger, "Found IMU entity: %s (id=%lu)",
-                imu_name_.c_str(),
+                candidates.front().first.c_str(),
                 static_cast<unsigned long>(imu_entity_));
         } else if (searched_ns > kEntityWait) {
-            const std::string which = auto_detect
-                ? std::string("with 'imu' in its name")
-                : "named '" + imu_name_ + "'";
+            const std::string which = auto_detect ? "" : " named '" + imu_name_ + "'";
             RCLCPP_WARN_THROTTLE(kLogger, *ros_->clock(), 10000,
-                "%s: no IMU sensor %s on this plugin's model after %.0f s of "
+                "%s: no IMU sensor%s on this plugin's model after %.0f s of "
                 "sim time; no IMU data is published until one appears.",
                 sensor_name_.c_str(), which.c_str(),
                 static_cast<double>(searched_ns.count()) / 1e9);
