@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
+#include <vector>
 
 namespace gz_gpu_ouster_lidar {
 

@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <vector>
 #include <unistd.h>  // getpid
 
 namespace gz_gpu_ouster_lidar {
