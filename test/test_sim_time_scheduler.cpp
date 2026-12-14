@@ -33,7 +33,7 @@ TEST(SimTimeScheduler, LidarGatePreservesAverageRateAcrossPhysicsTicks)
         if (gate.advance(now, 10ms).due) captures.push_back(now);
     }
     const std::vector<std::chrono::nanoseconds> expected{
-        0ms, 12ms, 20ms, 32ms, 40ms};
+        12ms, 20ms, 32ms, 40ms};
     EXPECT_EQ(captures, expected);
 }
 
@@ -74,11 +74,30 @@ TEST(SimTimeScheduler, LargeJumpBoundsCatchupAndSkipsOldest)
     EXPECT_EQ(batch.deadlines[batch.size - 1], 100ms);
 }
 
+TEST(SimTimeScheduler, LateImuJoinsTheOriginalGridWithoutBackfilling)
+{
+    PeriodicDeadlineScheduler scheduler;
+    EXPECT_EQ(scheduler.advance(32ms, 10ms, 5ms).size, 0u);
+    const auto batch = scheduler.advance(46ms, 10ms);
+    ASSERT_EQ(batch.size, 2u);
+    EXPECT_EQ(batch.deadlines[0], 35ms);
+    EXPECT_EQ(batch.deadlines[1], 45ms);
+    EXPECT_EQ(scheduler.advance(46ms, 10ms).size, 0u);
+
+    scheduler.reset();
+    const auto limit = std::chrono::nanoseconds::max();
+    EXPECT_EQ(scheduler.advance(limit - 5ns, 10ns, limit - 10ns).size, 0u);
+    const auto final = scheduler.advance(limit, 10ns);
+    ASSERT_EQ(final.size, 1u);
+    EXPECT_EQ(final.deadlines[0], limit);
+    EXPECT_EQ(scheduler.advance(limit, 10ns).size, 0u);
+}
+
 TEST(SimTimeScheduler, LidarGateExposesTheFrameBeingSwept)
 {
     SimTimeGate gate;
     EXPECT_FALSE(gate.initialized());
-    EXPECT_TRUE(gate.advance(1000ms, 100ms).due);
+    EXPECT_FALSE(gate.advance(1000ms, 100ms).due);
     EXPECT_TRUE(gate.initialized());
     EXPECT_EQ(gate.nextDeadline(), 1100ms);
     EXPECT_FALSE(gate.advance(1050ms, 100ms).due);
@@ -87,6 +106,33 @@ TEST(SimTimeScheduler, LidarGateExposesTheFrameBeingSwept)
     EXPECT_EQ(gate.nextDeadline(), 1200ms);
     gate.reset();
     EXPECT_FALSE(gate.initialized());
+}
+
+TEST(SimTimeScheduler, SweepIdentityUsesDeadlinesAcrossJitterJumpsAndRewinds)
+{
+    SimTimeGate gate;
+    const auto start = gate.advance(3ms, 100ms);
+    EXPECT_TRUE(start.reset);
+    EXPECT_FALSE(start.due);
+    EXPECT_EQ(start.deadline, 103ms);
+    const auto first = gate.advance(105ms, 100ms);
+    ASSERT_TRUE(first.due);
+    EXPECT_EQ(first.deadline, 103ms);
+    EXPECT_EQ(first.revolution, 0u);
+    EXPECT_FALSE(gate.advance(105ms, 100ms).due);
+    const auto next = gate.advance(204ms, 100ms);
+    EXPECT_EQ(next.deadline, 203ms);
+    EXPECT_EQ(next.revolution, 1u);
+    const auto jump = gate.advance(557ms, 100ms);
+    EXPECT_EQ(jump.deadline, 503ms);
+    EXPECT_EQ(jump.skipped, 2u);
+    EXPECT_EQ(jump.revolution, 4u);
+    EXPECT_EQ(gate.nextDeadline(), 603ms);
+    EXPECT_TRUE(gate.advance(4ms, 100ms).reset);
+    const auto reset = gate.advance(105ms, 100ms);
+    ASSERT_TRUE(reset.due);
+    EXPECT_EQ(reset.deadline, 104ms);
+    EXPECT_EQ(reset.revolution, 0u);
 }
 
 }  // namespace gz_gpu_ouster_lidar

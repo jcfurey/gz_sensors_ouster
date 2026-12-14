@@ -10,6 +10,7 @@
 #pragma once
 
 #include "lidar_common.hpp"
+#include "gz_gpu_ouster_lidar/sim_time_scheduler.hpp"
 #include <ouster_sim_core/packet_encoder.hpp>
 #include <ouster_sim_core/packet_pacing.hpp>
 #include <functional>
@@ -71,6 +72,12 @@ public:
     /// Sim thread: build the scan's packets from the channel buffers and
     /// wake the drain thread. Input buffers are not modified.
     void encodeScan(int64_t stamp_ns, uint64_t epoch,
+                    const uint32_t * range, const uint16_t * signal,
+                    const uint8_t * refl, const uint16_t * nearir);
+
+    /// Preserve the scheduled revolution even if the producer skipped a
+    /// sweep or a later job replaced a pending frame.
+    void encodeScan(const FrameMetadata & scan,
                     const uint32_t * range, const uint16_t * signal,
                     const uint8_t * refl, const uint16_t * nearir);
 

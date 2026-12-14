@@ -8,9 +8,11 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <numbers>
 #include <string>
 #include <thread>
 #include <vector>
@@ -136,13 +138,15 @@ protected:
         return {front(t_ms) + kHalfThickness, 0.0, 0.0, 0.0, 0.0, 0.0};
     }
 
-    void start(int samples, bool sensor_carries_wall)
+    void start(int samples, bool sensor_carries_wall, double sensor_speed = 0.0)
     {
         RaycastMirror::Params params;
         params.H = 1;
         params.W = kW;
         params.lidar_hz = 1000.0 / static_cast<double>(kPeriodMs);
         params.object_motion_samples = samples;
+        sensor_speed_ = sensor_speed;
+        params.motion_distortion = sensor_speed != 0.0;
         params.sensor_model = sensor_carries_wall ? wall_ : ::gz::sim::kNullEntity;
         params.beam_alt_f = &beam_deg_;
         params.beam_az_f = &beam_deg_;
@@ -156,7 +160,10 @@ protected:
         ::gz::sim::UpdateInfo info;
         info.simTime = std::chrono::milliseconds(t_ms);
         info.dt = std::chrono::milliseconds(1);
-        mirror_.postUpdate(info, ecm_, ::gz::math::Pose3d::Zero, 0, pp_);
+        const auto sweep = gate_.advance(info.simTime, std::chrono::milliseconds(kPeriodMs));
+        const ::gz::math::Pose3d sensor_pose{
+            sensor_speed_ * 1e-3 * t_ms, 0.0, 0.0, 0.0, 0.0, 0.0};
+        mirror_.postUpdate(info, ecm_, sensor_pose, sweep, 0, pp_);
         ecm_.endStep();
     }
 
@@ -166,7 +173,7 @@ protected:
     }
 
     // Step to t_ms, where a scan triggers, and return its ranges (mm).
-    std::vector<uint32_t> scanAt(int64_t t_ms)
+    std::vector<uint32_t> scanAt(int64_t t_ms, int64_t deadline_ms = -1)
     {
         step(t_ms);
         std::vector<uint32_t> range;
@@ -183,28 +190,23 @@ protected:
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         EXPECT_EQ(n, kW);
-        EXPECT_EQ(metadata.scan_end_ns, t_ms * 1000000);
+        EXPECT_EQ(metadata.scan_end_ns, (deadline_ms < 0 ? t_ms : deadline_ms) * 1000000);
         return range;
     }
 
-    // Columns that `scan` should see the wall with its face at
-    // front(when(m)), given `still`, a scan of the wall at front(0). Returns
-    // how many columns were checked.
+    // Intersect each beam with the wall at the time of its group capture.
     template <typename When>
-    int expectWall(const std::vector<uint32_t> & scan,
-                   const std::vector<uint32_t> & still, When when)
+    int expectWall(const std::vector<uint32_t> & scan, When when)
     {
-        if (scan.size() != static_cast<size_t>(kW) ||
-            still.size() != static_cast<size_t>(kW)) {
+        if (scan.size() != static_cast<size_t>(kW)) {
             ADD_FAILURE() << "missing scan";
             return 0;
         }
         int checked = 0;
         for (int m = 0; m < kW; ++m) {
-            // Within ~56 deg of the wall's normal (range from the still scan,
-            // which is kFront0 / cos(azimuth)): clear of its far edges.
-            if (still[m] == 0 || still[m] > 1800.0 * kFront0) continue;
-            const double expected = still[m] * front(when(m)) / kFront0;
+            const double cosine = std::cos(m * 2.0 * std::numbers::pi / kW);
+            if (cosine < 0.5) continue;  // within 60 degrees of the normal
+            const double expected = 1000.0 * front(when(m)) / cosine;
             EXPECT_NEAR(scan[m], expected, 2.5) << "column " << m;
             ++checked;
         }
@@ -216,6 +218,8 @@ protected:
     ::gz::sim::Entity wall_ = ::gz::sim::kNullEntity;
     std::vector<float> beam_deg_{0.0f};
     RayProcessParams pp_{};
+    double sensor_speed_ = 0.0;
+    SimTimeGate gate_;
     std::unique_ptr<RayProcessor> proc_;
     ProcessedFrameExchange exchange_;
     RaycastMirror mirror_{"test"};
@@ -224,16 +228,15 @@ protected:
 TEST_F(RaycastMirrorSweep, EachColumnGroupSeesTheWallWhereItWasWhenSwept)
 {
     start(kGroups, false);
-    // The first trigger starts the cadence: one capture, at that tick.
-    const auto still = scanAt(0);
-    steps(1, kPeriodMs - 1);
+    steps(0, kPeriodMs - 1);
     const auto swept = scanAt(kPeriodMs);
-    EXPECT_GT(expectWall(swept, still, [](int m) {
+    EXPECT_GT(expectWall(swept, [](int m) {
         return groupCaptureMs(kPeriodMs, m * kGroups / kW, kGroups);
     }), 20);
     // The first and last columns, either side of straight ahead, are captured
     // 94 ms apart: 0.47 m of travel, where one capture would put the last
     // column 46 mm further (5.6 deg off the normal).
+    ASSERT_EQ(swept.size(), kW);
     ASSERT_GT(swept[0], 0u);
     ASSERT_GT(swept[kW - 1], 0u);
     EXPECT_GT(static_cast<double>(swept[0]) - swept[kW - 1], 300.0);
@@ -242,9 +245,8 @@ TEST_F(RaycastMirrorSweep, EachColumnGroupSeesTheWallWhereItWasWhenSwept)
 TEST_F(RaycastMirrorSweep, OneSampleCapturesMovingObjectsMidScan)
 {
     start(1, false);
-    const auto still = scanAt(0);
-    steps(1, kPeriodMs - 1);
-    EXPECT_GT(expectWall(scanAt(kPeriodMs), still, [](int) {
+    steps(0, kPeriodMs - 1);
+    EXPECT_GT(expectWall(scanAt(kPeriodMs), [](int) {
         return groupCaptureMs(kPeriodMs, 0, 1);
     }), 20);
 }
@@ -254,27 +256,53 @@ TEST_F(RaycastMirrorSweep, TheSensorsOwnModelStaysWithTheSensorPose)
     // Without motion_distortion the sensor casts from its pose at the
     // trigger, so a model carrying it is captured there too.
     start(kGroups, true);
-    const auto still = scanAt(0);
-    steps(1, kPeriodMs - 1);
-    EXPECT_GT(expectWall(scanAt(kPeriodMs), still, [](int) { return kPeriodMs; }), 20);
+    steps(0, kPeriodMs - 1);
+    EXPECT_GT(expectWall(scanAt(kPeriodMs), [](int) { return kPeriodMs; }), 20);
 }
 
 TEST_F(RaycastMirrorSweep, ARewindRestartsTheSweepFromTheNewTime)
 {
     start(kGroups, false);
-    const auto still = scanAt(0);
-    steps(1, kPeriodMs - 1);
+    steps(0, kPeriodMs - 1);
     scanAt(kPeriodMs);
     // Halfway through the next scan, rewind to 20 ms (a world reset): the
-    // cadence restarts there with a snapshot, and captures taken before the
-    // rewind are dropped.
+    // start a new complete sweep and discard the previous captures.
     steps(kPeriodMs + 1, kPeriodMs + 50);
     const int64_t rewound = 20;
-    EXPECT_GT(expectWall(scanAt(rewound), still, [](int) { return rewound; }), 20);
-    steps(rewound + 1, rewound + kPeriodMs - 1);
-    EXPECT_GT(expectWall(scanAt(rewound + kPeriodMs), still, [](int m) {
+    steps(rewound, rewound + kPeriodMs - 1);
+    EXPECT_GT(expectWall(scanAt(rewound + kPeriodMs), [](int m) {
         return groupCaptureMs(rewound + kPeriodMs, m * kGroups / kW, kGroups);
     }), 20);
+}
+
+TEST_F(RaycastMirrorSweep, LateTickAlsoCapturesTheStartOfTheNextSweep)
+{
+    // With 7 ms physics steps the tick at 105 ms closes the first frame
+    // and is already past the first group midpoint of the next frame.
+    start(kGroups, false);
+    for (int t = 0; t < kPeriodMs; t += 7) step(t);
+    ASSERT_EQ(scanAt(105, 100).size(), kW);
+    for (int t = 112; t < 2 * kPeriodMs; t += 7) step(t);
+    EXPECT_GT(expectWall(scanAt(203, 200), [](int m) {
+        const auto capture = groupCaptureMs(200, m * kGroups / kW, kGroups);
+        return 7 * ((capture + 6) / 7);
+    }), 20);
+}
+
+TEST_F(RaycastMirrorSweep, InterpolatesSensorAtColumnTimesWhenTriggerIsLate)
+{
+    constexpr double speed = 10.0;
+    start(kGroups, false, speed);
+    for (int t = 0; t < kPeriodMs; t += 3) step(t);
+    const auto scan = scanAt(102, kPeriodMs);
+    ASSERT_EQ(scan.size(), kW);
+    for (int m : {0, kW - 1}) {
+        const auto capture = groupCaptureMs(kPeriodMs, m * kGroups / kW, kGroups);
+        const double wall_x = front(3 * ((capture + 2) / 3));
+        const double sensor_x = speed * (m + 1) * 0.1 / kW;
+        const double cosine = std::cos(m * 2.0 * std::numbers::pi / kW);
+        EXPECT_NEAR(scan[m], 1000.0 * (wall_x - sensor_x) / cosine, 2.5);
+    }
 }
 
 }  // namespace

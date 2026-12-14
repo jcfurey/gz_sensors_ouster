@@ -460,6 +460,7 @@ if(BUILD_TESTING)
   # Test: scan-frame triple buffer (header-only, no deps beyond the STL)
   ament_add_gtest(test_frame_exchange test/test_frame_exchange.cpp)
   target_include_directories(test_frame_exchange PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
   # Test: exact scan-column and sim-time cadence math (header-only)

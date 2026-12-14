@@ -60,6 +60,15 @@ TEST(Lifecycle, RepeatedConstructDestruct)
     SUCCEED();
 }
 
+TEST(Lifecycle, GazeboCanResetAnUnconfiguredPluginInPlace)
+{
+    GzGpuOusterLidarSystem plugin;
+    ::gz::sim::EntityComponentManager ecm;
+    ::gz::sim::ISystemReset & reset = plugin;
+    reset.Reset({}, ecm);
+    reset.Reset({}, ecm);
+}
+
 TEST(Lifecycle, ImmediateShutdownOfConfiguredInterface)
 {
     RosInterfaceConfig config;

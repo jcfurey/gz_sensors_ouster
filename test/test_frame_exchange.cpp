@@ -28,7 +28,7 @@ TEST(FrameExchange, PublishThenTakeHandsOverTheFrame)
 {
     FrameExchange ex;
     std::vector<float> in = {1.0f, 2.0f, 3.0f};
-    const FrameMetadata published{123456789, 7};
+    const FrameMetadata published{123456789, 7, 29};
     EXPECT_FALSE(ex.publish(in, 3, published));
 
     std::vector<float> out;
@@ -41,6 +41,7 @@ TEST(FrameExchange, PublishThenTakeHandsOverTheFrame)
     EXPECT_EQ(out[2], 3.0f);
     EXPECT_EQ(received.scan_end_ns, published.scan_end_ns);
     EXPECT_EQ(received.epoch, published.epoch);
+    EXPECT_EQ(received.revolution, published.revolution);
 
     // Slot consumed: the next take is empty.
     EXPECT_FALSE(ex.take(out, n, received));
@@ -132,7 +133,7 @@ TEST(ProcessedFrameExchange, TypedChannelsAndMetadataCirculateTogether)
     std::vector<uint8_t> reflectivity{1, 2};
     std::vector<uint16_t> nearir{30, 40};
     EXPECT_FALSE(ex.publish(range, signal, reflectivity, nearir, 2,
-                            FrameMetadata{99, 4}));
+                            FrameMetadata{99, 4, 13}));
 
     std::vector<uint32_t> out_range;
     std::vector<uint16_t> out_signal;
@@ -149,6 +150,7 @@ TEST(ProcessedFrameExchange, TypedChannelsAndMetadataCirculateTogether)
     EXPECT_EQ(out_nearir, (std::vector<uint16_t>{30, 40}));
     EXPECT_EQ(metadata.scan_end_ns, 99);
     EXPECT_EQ(metadata.epoch, 4u);
+    EXPECT_EQ(metadata.revolution, 13u);
 }
 
 }  // namespace gz_gpu_ouster_lidar

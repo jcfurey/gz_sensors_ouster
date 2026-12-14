@@ -100,6 +100,10 @@ public:
     /// non-deterministically so concurrent sensors draw independent noise.
     void seed(uint64_t value);
 
+    /// Establish the lidar sweep origin even if the IMU entity or its
+    /// kinematics become available later.
+    void startEpoch(std::chrono::nanoseconds origin);
+
     /// Advance to sim time `now` given the current nominal (noise-free)
     /// angular velocity (rad/s) and proper acceleration (m/s^2), both in the
     /// IMU body frame. Fills `out` with every sample deadline in (previous
@@ -117,6 +121,7 @@ private:
     std::optional<ouster_sim_core::OusterImuPacketPipeline> pipeline_;
     uint64_t epoch_ = 0;
     PeriodicDeadlineScheduler scheduler_;
+    std::optional<std::chrono::nanoseconds> first_sample_;
 
     // Interpolation state: the previous physics state.
     bool state_valid_ = false;

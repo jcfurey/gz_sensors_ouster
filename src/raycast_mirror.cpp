@@ -428,14 +428,14 @@ void RaycastMirror::buildColumnPoses(std::chrono::nanoseconds scan_end,
     // et al., BMVC 2013; Furgale et al., ICRA 2012 — full splines are for
     // estimation; playback of known sim poses only needs interpolation).
     const int W = params_.W;
-    const auto T = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::duration<double>(1.0 / params_.lidar_hz));
+    const auto period = periodFromHz(params_.lidar_hz);
     col_r.resize(static_cast<size_t>(9 * W));
     col_t.resize(static_cast<size_t>(3 * W));
 
     size_t hint = 0;  // history is time-sorted; t_m is increasing in m
     for (int m = 0; m < W; ++m) {
-        const auto t_m = scan_end - T + (T * (m + 1)) / W;
+        const auto t_m = std::chrono::nanoseconds(
+            columnTimestampNs(scan_end.count(), period.count(), m, W));
 
         // Find the first history sample at/after t_m, starting from hint.
         while (hint < pose_history_.size() &&
@@ -470,30 +470,31 @@ void RaycastMirror::postUpdate(
     const ::gz::sim::UpdateInfo & info,
     const ::gz::sim::EntityComponentManager & ecm,
     const ::gz::math::Pose3d & sensor_pose,
+    const SimTimeGate::Result & sweep,
     uint64_t epoch,
     const RayProcessParams & process_params)
 {
-    // Record the sensor pose every tick (cheap) so per-column poses can be
-    // interpolated over the scan period; trim history older than one period
-    // plus margin.
-    if (params_.motion_distortion) {
-        const auto now =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(info.simTime);
-        // Sim-time rewind (world reset): the history holds poses stamped ahead
-        // of `now`, so the append gate below would never admit new samples and
-        // the trim delta would go negative — buildColumnPoses would then clamp
-        // every column to the stale pre-reset pose for the whole rewound span.
-        // Drop the history and start fresh from the post-reset pose.
-        if (!pose_history_.empty() && now < pose_history_.back().first) {
+    const auto sim_now =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(info.simTime);
+    const auto period = periodFromHz(params_.lidar_hz);
+    if (sweep.reset || sweep.skipped != 0) {
+        sweep_next_ = 0;
+        std::fill(sweep_captured_.begin(), sweep_captured_.end(), 0);
+        if (sweep.reset) {
             pose_history_.clear();
+            pending_rebuild_ = true;
         }
-        if (pose_history_.empty() || pose_history_.back().first < now) {
-            pose_history_.emplace_back(now, sensor_pose);
+    }
+
+    // Record the sensor pose every tick (cheap) so per-column poses can be
+    // interpolated. Keep the last sample preceding the start of the sweep
+    // even when the trigger tick lands well after the deadline.
+    if (params_.motion_distortion) {
+        if (pose_history_.empty() || pose_history_.back().first < sim_now) {
+            pose_history_.emplace_back(sim_now, sensor_pose);
         }
-        const auto keep = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::duration<double>(1.2 / params_.lidar_hz));
         while (pose_history_.size() > 2 &&
-               now - pose_history_.front().first > keep) {
+               pose_history_[1].first <= sweep.deadline - period) {
             pose_history_.pop_front();
         }
     }
@@ -522,17 +523,12 @@ void RaycastMirror::postUpdate(
     // Capture the moving visuals as the sensor sweeps each column group of
     // the frame ending at the gate's next deadline, so the cast shows each
     // group a moving object where it was when that group was acquired.
-    const auto sim_now =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(info.simTime);
-    const auto period = periodFromHz(params_.lidar_hz);
     const int groups = sweepGroups();
-    // A rewind resets the gate, which then triggers with gate.reset, so
-    // nothing captured before it is cast.
-    if (scene_ && scan_gate_.initialized() && sweep_next_ < groups) {
+    const auto captureDue = [&](std::chrono::nanoseconds elapsed) {
         int due = 0;
         while (sweep_next_ + due < groups &&
-               sim_now.count() >= columnGroupMidTimestampNs(
-                   scan_gate_.nextDeadline().count(), period.count(),
+               elapsed.count() >= columnGroupMidTimestampNs(
+                   period.count(), period.count(),
                    sweep_next_ + due, groups, params_.W)) {
             ++due;
         }
@@ -541,16 +537,13 @@ void RaycastMirror::postUpdate(
             captureSweep(ecm, sweep_next_, due - 1);
             sweep_next_ += due;
         }
+    };
+    if (scene_ && !sweep.reset) {
+        captureDue(sim_now - (sweep.deadline - period));
     }
 
-    // Gate on sim time before traversing the scene. The deadline advances
-    // from its previous target rather than re-anchoring at the current tick,
-    // so a physics step that does not divide the scan period produces bounded
-    // 8/12 ms-style jitter instead of a permanently low average rate. The
-    // frame is stamped with sim_now: static geometry, and the sensor pose
-    // unless motion_distortion is set, are captured at this tick.
-    const auto gate = scan_gate_.advance(sim_now, period);
-    if (!gate.due) return;
+    // Build the scene at startup so the first sweep can sample moving objects.
+    if (scene_ && !sweep.due && !sweep.reset) return;
 
     // Rebuild when visual identity, geometry/material state, or pending changes occur.
     size_t visual_count = 0;
@@ -574,6 +567,7 @@ void RaycastMirror::postUpdate(
         visual_signature_ = visual_signature;
         pending_rebuild_ = false;
     }
+    if (!sweep.due) return;
 
     // ── Per-scan transforms + sensor pose ────────────────────────────────────
     // Reclaim the worker's previous storage when the job slot is idle.
@@ -590,8 +584,7 @@ void RaycastMirror::postUpdate(
     // first frame, a rewind, skipped frames, or a scene rebuilt at this tick)
     // as it is now.
     const size_t n_refs = refs_.size();
-    const bool swept = !gate.reset && gate.skipped == 0 &&
-                       sweep_version_ == scene_version_ &&
+    const bool swept = sweep_version_ == scene_version_ &&
                        sweep_captured_.size() == static_cast<size_t>(groups) &&
                        sweep_xforms_.size() == static_cast<size_t>(groups) * n_refs;
     post_xforms_.resize(static_cast<size_t>(groups) * n_refs);
@@ -606,13 +599,16 @@ void RaycastMirror::postUpdate(
     }
     sweep_next_ = 0;
     std::fill(sweep_captured_.begin(), sweep_captured_.end(), 0);
+    // A late physics tick can also be the first opportunity to sample
+    // one or more groups of the next revolution.
+    if (sim_now > sweep.deadline) captureDue(sim_now - sweep.deadline);
 
     // Per-column poses for motion distortion (needs ≥ 2 history samples to
     // interpolate; falls back to the snapshot pose otherwise).
     post_col_r_.clear();
     post_col_t_.clear();
     if (params_.motion_distortion && pose_history_.size() >= 2) {
-        buildColumnPoses(sim_now, post_col_r_, post_col_t_);
+        buildColumnPoses(sweep.deadline, post_col_r_, post_col_t_);
     }
 
     // Sun for the NEAR_IR ambient model: first directional light in the
@@ -677,7 +673,7 @@ void RaycastMirror::postUpdate(
         job_col_t_.swap(post_col_t_);
         job_obscurants_.swap(post_obscurants_);
         job_rng_salt_ = ++scan_counter_;
-        job_metadata_ = FrameMetadata{sim_now.count(), epoch};
+        job_metadata_ = sweep.metadata(epoch);
         job_process_params_ = process_params;
         std::memcpy(job_sun_, sun, sizeof(sun));
         job_ready_ = true;

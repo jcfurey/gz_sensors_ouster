@@ -55,6 +55,7 @@ GZ_ADD_PLUGIN(
     GzGpuOusterLidarSystem,
     ::gz::sim::System,
     ::gz::sim::ISystemConfigure,
+    ::gz::sim::ISystemReset,
     ::gz::sim::ISystemPostUpdate)
 
 GZ_ADD_PLUGIN_ALIAS(
@@ -757,24 +758,17 @@ void GzGpuOusterLidarSystem::OnRender()
         // the cameras while paused is cheap and desirable.)
         if (paused_.load(std::memory_order_acquire)) return;
 
-        // ── Throttle to lidar_hz_ on SIM time ───────────────────────────────
-        // Pace on sim time (published by PostUpdate) rather than wall-clock so
-        // the panels scan rate tracks lidar_hz at any real-time factor and
-        // matches the sim-time packet timestamps. Rendering when the sim time
-        // has rewound (world reset: sim_ns < last) re-arms instead of stalling
-        // until the clock catches back up.
+        // Consume each scheduled sweep at most once. Render jitter or a slow
+        // rig startup must not change the timestamp or the frame number.
         ::gz::math::Pose3d pose;
         FrameMetadata metadata;
         {
             std::lock_guard<std::mutex> lk(pose_mtx_);
+            if (!pending_panel_scan_) return;
             pose = cached_pose_;
-            metadata.scan_end_ns = cached_pose_sim_ns_;
-            metadata.epoch = cached_pose_epoch_;
+            metadata = *pending_panel_scan_;
+            pending_panel_scan_.reset();
         }
-        const auto gate = panel_scan_gate_.advance(
-            std::chrono::nanoseconds(metadata.scan_end_ns),
-            periodFromHz(lidar_hz_));
-        if (!gate.due) return;
 
         rig_->renderScan(pose, *exchange_, metadata);
         return;
@@ -782,6 +776,7 @@ void GzGpuOusterLidarSystem::OnRender()
 
     // ── Lazy panel-rig initialisation ────────────────────────────────────────
     if (rig_->ensureCreated(min_range_, max_range_, visibility_mask_)) {
+        rig_destroyed_ = false;
         sensor_initialized_.store(true, std::memory_order_release);
         RCLCPP_INFO(kLogger,
             "Panel rig created: %d depth cameras, beam altitude span "
@@ -803,7 +798,30 @@ void GzGpuOusterLidarSystem::OnRenderTeardown()
     if (rig_ && !rig_destroyed_) {
         rig_->destroy();
         rig_destroyed_ = true;
+        sensor_initialized_.store(false, std::memory_order_release);
     }
+}
+
+void GzGpuOusterLidarSystem::Reset(
+    const ::gz::sim::UpdateInfo &, ::gz::sim::EntityComponentManager &)
+{
+    // Without ISystemReset Gazebo destroys and reloads the plugin on the
+    // server thread. Only the rendering thread can safely release the rig.
+    resetAcquisition();
+}
+
+void GzGpuOusterLidarSystem::resetAcquisition()
+{
+    paused_.store(true, std::memory_order_release);
+    ++sim_epoch_;
+    if (encoder_) encoder_->setSimulationState(true, sim_epoch_);
+    scan_gate_.reset();
+    last_post_sim_time_ = std::chrono::nanoseconds(-1);
+    entity_search_start_ = std::chrono::nanoseconds(-1);
+    lidar_frame_found_ = false;
+    imu_entity_found_ = false;
+    std::lock_guard<std::mutex> lk(pose_mtx_);
+    pending_panel_scan_.reset();
 }
 
 // ── ISystemPostUpdate ────────────────────────────────────────────────────────
@@ -846,8 +864,7 @@ void GzGpuOusterLidarSystem::PostUpdate(
     const auto sim_now_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(info.simTime);
     if (last_post_sim_time_.count() >= 0 && sim_now_ns < last_post_sim_time_) {
-        ++sim_epoch_;
-        entity_search_start_ = sim_now_ns;
+        resetAcquisition();
     }
     if (entity_search_start_.count() < 0) entity_search_start_ = sim_now_ns;
     last_post_sim_time_ = sim_now_ns;
@@ -984,22 +1001,22 @@ void GzGpuOusterLidarSystem::PostUpdate(
         }
     }
 
-    // ── Cache world pose for the rendering thread ────────────────────────────
-    if (lidar_frame_found_) {
-        auto worldPose = ::gz::sim::worldPose(lidar_frame_entity_, ecm);
+    const auto sweep = scan_gate_.advance(sim_now_ns, periodFromHz(lidar_hz_));
+    if (sweep.reset && imu_sampler_) {
+        guarded("IMU clock", [&] { imu_sampler_->startEpoch(sim_now_ns); });
+    }
+
+    // Hand off the pose and the scheduled identity as one snapshot.
+    if (rig_ && lidar_frame_found_ && sweep.due) {
+        const auto pose = ::gz::sim::worldPose(lidar_frame_entity_, ecm);
         std::lock_guard<std::mutex> lk(pose_mtx_);
-        cached_pose_ = worldPose;
-        cached_pose_sim_ns_ = sim_now_ns.count();
-        cached_pose_epoch_ = sim_epoch_;
+        cached_pose_ = pose;
+        pending_panel_scan_ = sweep.metadata(sim_epoch_);
     }
 
     // ── Full raycast mode: mirror the scene and post a scan job ─────────────
     if (mirror_ && lidar_frame_found_) {
-        ::gz::math::Pose3d sensor_pose;
-        {
-            std::lock_guard<std::mutex> lk(pose_mtx_);
-            sensor_pose = cached_pose_;
-        }
+        const auto sensor_pose = ::gz::sim::worldPose(lidar_frame_entity_, ecm);
         const auto process_params = makeRayProcessParams();
         if (!memory_logged_) {
             const size_t n = static_cast<size_t>(meta_->H) * meta_->W;
@@ -1023,7 +1040,7 @@ void GzGpuOusterLidarSystem::PostUpdate(
         }
         guarded("raycast mirror", [&] {
             mirror_->postUpdate(
-                info, ecm, sensor_pose, sim_epoch_, process_params);
+                info, ecm, sensor_pose, sweep, sim_epoch_, process_params);
         });
     }
 
@@ -1049,7 +1066,7 @@ void GzGpuOusterLidarSystem::PostUpdate(
                 sensor_name_.c_str(), local_n, meta_->H * meta_->W);
         } else {
             guarded("scan", [&] {
-                publishChannels(frame_metadata.scan_end_ns);
+                publishChannels(frame_metadata);
             });
         }
     } else if (ray_mode_ != "raycast" &&
@@ -1063,7 +1080,7 @@ void GzGpuOusterLidarSystem::PostUpdate(
                 static_cast<unsigned long>(sim_epoch_));
         } else {
             guarded("scan", [&] {
-                encodeAndPublish(frame_metadata.scan_end_ns,
+                encodeAndPublish(frame_metadata,
                                  process_buf_.data(), local_n);
             });
         }
@@ -1116,10 +1133,10 @@ RayProcessParams GzGpuOusterLidarSystem::makeRayProcessParams() const
 }
 
 void GzGpuOusterLidarSystem::encodeAndPublish(
-    int64_t stamp_ns,
+    const FrameMetadata & scan,
     const float * raw_data, int raw_n)
 {
-    if (stamp_ns <= 0) return;
+    if (scan.scan_end_ns <= 0) return;
     if (!meta_ || !ray_processor_ || !encoder_ || !ros_) return;
     const int H = meta_->H;
     const int W = meta_->W;
@@ -1175,18 +1192,18 @@ void GzGpuOusterLidarSystem::encodeAndPublish(
         nearir_buf_.data(),
         pp);
 
-    publishChannels(stamp_ns);
+    publishChannels(scan);
 }
 
-void GzGpuOusterLidarSystem::publishChannels(int64_t stamp_ns)
+void GzGpuOusterLidarSystem::publishChannels(const FrameMetadata & scan)
 {
-    if (stamp_ns <= 0 || !encoder_ || !ros_) return;
+    if (scan.scan_end_ns <= 0 || !encoder_ || !ros_) return;
 
     // ── Packets + image topics ───────────────────────────────────────────────
-    encoder_->encodeScan(stamp_ns, sim_epoch_,
+    encoder_->encodeScan(scan,
                          range_buf_.data(), signal_buf_.data(),
                          reflectivity_buf_.data(), nearir_buf_.data());
-    ros_->publishImages(stamp_ns, range_buf_.data(), signal_buf_.data(),
+    ros_->publishImages(scan.scan_end_ns, range_buf_.data(), signal_buf_.data(),
                         reflectivity_buf_.data(), nearir_buf_.data());
 }
 

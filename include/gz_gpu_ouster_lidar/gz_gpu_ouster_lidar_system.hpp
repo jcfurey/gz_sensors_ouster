@@ -56,6 +56,7 @@ class RosInterface;
 class GzGpuOusterLidarSystem
         : public ::gz::sim::System,
             public ::gz::sim::ISystemConfigure,
+            public ::gz::sim::ISystemReset,
             public ::gz::sim::ISystemPostUpdate
 {
 public:
@@ -68,6 +69,10 @@ public:
         const std::shared_ptr<const sdf::Element> & sdf,
         ::gz::sim::EntityComponentManager & ecm,
         ::gz::sim::EventManager & event_mgr) override;
+
+    // Keep the render-thread resources alive across a world reset.
+    void Reset(const ::gz::sim::UpdateInfo & info,
+               ::gz::sim::EntityComponentManager & ecm) override;
 
     // ISystemPostUpdate — called every sim step (read-only, parallel-safe)
     void PostUpdate(
@@ -188,8 +193,7 @@ private:
     bool lidar_frame_found_ = false;
     std::mutex pose_mtx_;
     ::gz::math::Pose3d cached_pose_;
-    int64_t cached_pose_sim_ns_ = 0;
-    uint64_t cached_pose_epoch_ = 0;
+    std::optional<FrameMetadata> pending_panel_scan_;
     ::gz::sim::Entity imu_entity_{::gz::sim::kNullEntity};
     bool imu_entity_found_ = false;
     std::string image_frame_id_;
@@ -211,10 +215,9 @@ private:
     // dtor fallback). Written on the render thread (OnRenderTeardown) and the
     // main thread (dtor), both under render_busy_mtx_.
     bool rig_destroyed_ = false;
-    // Panels-mode cadence is evaluated on the render thread from the coherent
-    // pose/time/epoch snapshot protected by pose_mtx_.
-    SimTimeGate panel_scan_gate_;
-    // PostUpdate owns these. A backwards clock step starts a new acquisition
+    // Both ray modes and the IMU use the simulation thread's sweep origin.
+    SimTimeGate scan_gate_;
+    // The simulation thread owns these. A reset or clock rewind starts a new
     // epoch; producer metadata prevents pre-reset work crossing that boundary.
     std::chrono::nanoseconds last_post_sim_time_{-1};
     uint64_t sim_epoch_ = 0;
@@ -259,12 +262,13 @@ private:
     // ── Private methods ──────────────────────────────────────────────────────
     void OnRender();
     void OnRenderTeardown();
+    void resetAcquisition();
     /// Parse the <obscurant> volumes and the particle-mirroring knobs into
     /// obscurants_. Called from Configure once the SDF is available.
     void parseObscurants(const std::shared_ptr<const sdf::Element> & sdf);
-    void encodeAndPublish(int64_t stamp_ns, const float * raw_data, int raw_n);
+    void encodeAndPublish(const FrameMetadata & scan, const float * raw_data, int raw_n);
     RayProcessParams makeRayProcessParams() const;
-    void publishChannels(int64_t stamp_ns);
+    void publishChannels(const FrameMetadata & scan);
     void publishImu(const ::gz::sim::UpdateInfo & info,
                     const ::gz::sim::EntityComponentManager & ecm);
     void publishImuMsg(const ImuSample & sample);

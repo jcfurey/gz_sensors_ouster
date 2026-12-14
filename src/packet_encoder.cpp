@@ -123,7 +123,16 @@ void PacketEncoder::encodeScan(int64_t stamp_ns, uint64_t epoch,
                                const uint32_t * range, const uint16_t * signal,
                                const uint8_t * refl, const uint16_t * nearir)
 {
+    encodeScan({stamp_ns, epoch, revolution_}, range, signal, refl, nearir);
+}
+
+void PacketEncoder::encodeScan(const FrameMetadata & scan,
+                               const uint32_t * range, const uint16_t * signal,
+                               const uint8_t * refl, const uint16_t * nearir)
+{
     if (!encoder_ || shutdown_.load()) return;
+    const auto stamp_ns = scan.scan_end_ns;
+    const auto epoch = scan.epoch;
     if (!range || !signal || !refl || !nearir || stamp_ns <= 0) {
         throw std::invalid_argument("scan requires channel buffers and a positive timestamp");
     }
@@ -135,11 +144,11 @@ void PacketEncoder::encodeScan(int64_t stamp_ns, uint64_t epoch,
     }
     const auto count = static_cast<size_t>(meta_->H) * meta_->W;
     const ouster_sim_core::OusterScanFrameView frame{
-        revolution_, std::max(int64_t{0}, stamp_ns - period),
+        scan.revolution, std::max(int64_t{0}, stamp_ns - period),
         static_cast<uint32_t>(meta_->W), static_cast<uint16_t>(meta_->H),
         column_timestamps_, {range, count}, {signal, count}, {refl, count}, {nearir, count}};
     encoder_->encode(frame, encode_pkts_);
-    ++revolution_;
+    revolution_ = scan.revolution + 1;
 
     // ── Wake drain thread ────────────────────────────────────────────────────
     bool overwrote = false;

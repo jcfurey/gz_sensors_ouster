@@ -15,17 +15,14 @@
 
 #pragma once
 
+#include "gz_gpu_ouster_lidar/sim_time_scheduler.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <vector>
 
 namespace gz_gpu_ouster_lidar {
-
-struct FrameMetadata {
-    int64_t scan_end_ns = 0;
-    uint64_t epoch = 0;
-};
 
 class FrameExchange {
 public:

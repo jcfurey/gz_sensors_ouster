@@ -84,7 +84,29 @@ void OusterImuSampler::resetEpoch()
     ++epoch_;
     if (pipeline_) {
         pipeline_->reset(epoch_);
+        if (first_sample_) pipeline_->setFirstSampleTimestamp(first_sample_->count());
     }
+}
+
+void OusterImuSampler::startEpoch(std::chrono::nanoseconds origin)
+{
+    // Modern samples close equal groups of lidar columns in (start, end].
+    // Legacy and packet-less devices still sample on the first state.
+    if (pipeline_ && !pipeline_->contract().legacy) {
+        if (origin > std::chrono::nanoseconds::max() - sample_period_) {
+            throw std::overflow_error("first IMU sample timestamp would wrap");
+        }
+        first_sample_ = origin + sample_period_;
+    }
+    scheduler_.reset();
+    if (state_valid_) {
+        resetEpoch();
+    } else if (first_sample_) {
+        pipeline_->setFirstSampleTimestamp(first_sample_->count());
+    }
+    gyro_bias_ = {};
+    accel_bias_ = {};
+    state_valid_ = false;
 }
 
 void OusterImuSampler::step(
@@ -95,21 +117,12 @@ void OusterImuSampler::step(
     ImuStepResult & out)
 {
     out.clear();
-    const bool started = state_valid_;
-    const auto batch = scheduler_.advance(now, sample_period_);
-    if (batch.reset) {
-        // A rewind starts a new stochastic sensor epoch and a new packet
-        // time domain (the pipeline rejects backwards time). Carrying a bias
-        // random walk backwards through time would make bag concatenation
-        // and repeatable reset tests physically inconsistent.
-        out.reset = true;
-        gyro_bias_ = {};
-        accel_bias_ = {};
-        state_valid_ = false;
-        if (started) {
-            resetEpoch();
-        }
+    if ((state_valid_ && now < previous_time_) ||
+        (!first_sample_ && pipeline_ && !pipeline_->contract().legacy)) {
+        startEpoch(now);
     }
+    const auto batch = scheduler_.advance(now, sample_period_, first_sample_);
+    out.reset = batch.reset;
     out.skipped = batch.skipped;
     if (!rng_seeded_) {
         seed(deriveNonDeterministicSeed(this));

@@ -9,6 +9,8 @@
 // measurements per packet, header + CRC) profiles.
 
 #include "imu_sampler.hpp"
+#include "ouster_metadata.hpp"
+#include "packet_encoder.hpp"
 
 #include "ouster_sim_core/detail/sdk_compat.hpp"
 
@@ -17,13 +19,16 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 #ifndef GZ_TEST_METADATA_DIR
 #error "GZ_TEST_METADATA_DIR must be defined at compile time"
@@ -250,7 +255,7 @@ TEST(ImuPackets, ModernSiInputsRoundTripThroughSdkDecode)
 
     Recording run;
     drive(sampler, kStart, kStart + 200ms, kPhysicsStep, {}, run);
-    ASSERT_EQ(run.samples.size(), 129u);  // 0.2 s at 640 Hz, inclusive
+    ASSERT_EQ(run.samples.size(), 128u);  // two complete sweeps in (start, end]
     ASSERT_EQ(run.packets.size(), run.samples.size() / 8);  // 16 full packets
 
     const SdkDecoder decoder(metadata);
@@ -267,7 +272,7 @@ TEST(ImuPackets, ModernSiInputsRoundTripThroughSdkDecode)
         ASSERT_TRUE(packet.crc().has_value());
         EXPECT_EQ(packet.crc().value(), packet.calculate_crc());
 
-        const auto first = kStart + 1'562'500ns * static_cast<int64_t>(p * 8);
+        const auto first = kStart + 1'562'500ns * static_cast<int64_t>(p * 8 + 1);
         EXPECT_EQ(packet.nmea_ts(), static_cast<uint64_t>(first.count()));
         const auto timestamps = packet.timestamp();
         const auto status = packet.status();
@@ -282,10 +287,87 @@ TEST(ImuPackets, ModernSiInputsRoundTripThroughSdkDecode)
             EXPECT_EQ(timestamps(m), static_cast<uint64_t>(stamp.count()));
             EXPECT_EQ(status(m), 1u);
             // 64 samples per frame over 1024 columns: every 16th column.
-            EXPECT_EQ(ids(m), ((p * 8 + m) % 64) * 16u);
+            EXPECT_EQ(ids(m), ((p * 8 + m) % 64 + 1) * 16u - 1);
             expectVec3Near(accel, m, expected.proper_acceleration, "accel");
             expectVec3Near(gyro, m, expected.angular_velocity, "gyro");
         }
+    }
+}
+
+TEST(ImuPackets, ModernSamplesMatchDecodedLidarAcrossDroppedScansAndRewinds)
+{
+    const auto path = std::filesystem::temp_directory_path() /
+        ("gz_ouster_imu_" + std::to_string(getpid()) + ".json");
+    std::ofstream(path) << modernJson(8, 8);
+    gz_gpu_ouster_lidar::OusterMetadata metadata;
+    double maximum = 0;
+    const bool loaded = metadata.load(path, true, "rev07", false, maximum);
+    std::filesystem::remove(path);
+    ASSERT_TRUE(loaded);
+    const SdkDecoder decoder(metadata.core());
+    const auto & format = decoder.format();
+    OusterImuSampler sampler(metadata.core(), 100ms, 9);
+    SimTimeGate gate;
+    const size_t count = metadata.H * metadata.W;
+    std::vector<uint32_t> range(count);
+    std::vector<uint16_t> signal(count), nearir(count);
+    std::vector<uint8_t> refl(count);
+    std::vector<std::vector<uint8_t>> packets;
+    PacketEncoder encoder;
+    encoder.start(&metadata, [&](const auto & msg) { packets.push_back(msg.buf); },
+                  10, ouster_sim_core::PacketDeliveryMode::kBurst);
+
+    for (uint64_t epoch : {0u, 1u}) {
+        const auto origin = epoch == 0 ? 1s : 0s;
+        encoder.setSimulationState(false, epoch);
+        std::map<std::pair<uint32_t, uint16_t>, uint64_t> imu;
+        uint64_t previous = 0;
+        int matched = 0;
+        // The physics step does not divide the scan period. The second
+        // epoch also delays availability of the IMU by 27 ms.
+        for (auto dt = 0ms; dt <= 405ms; dt += 3ms) {
+            const auto now = origin + dt;
+            const auto sweep = gate.advance(now, 100ms);
+            if (sweep.reset) sampler.startEpoch(now);
+            if (epoch == 0 || dt >= 27ms) {
+                ImuStepResult out;
+                sampler.step(now, {}, {}, {}, out);
+                ASSERT_TRUE(out.packet_error.empty()) << out.packet_error;
+                for (const auto & encoded : out.packets) {
+                    const auto packet = decoder.decode(encoded);
+                    const auto ids = packet.measurement_id();
+                    const auto stamps = packet.timestamp();
+                    for (int i = 0; i < ids.size(); ++i) {
+                        imu[{packet.frame_id(), ids(i)}] = stamps(i);
+                    }
+                }
+            }
+            if (!sweep.due || (epoch == 0 && sweep.revolution == 1)) continue;
+            encoder.encodeScan(sweep.metadata(epoch), range.data(), signal.data(),
+                               refl.data(), nearir.data());
+            ASSERT_TRUE(encoder.flush(2s));
+            ASSERT_EQ(packets.size(), metadata.W / metadata.cpp);
+            for (const auto & bytes : packets) {
+                const auto id = format.frame_id(bytes.data());
+                ASSERT_EQ(id, metadata.core().packetFrameId(sweep.revolution));
+                for (int i = 0; i < metadata.cpp; ++i) {
+                    const auto * col = format.nth_col(i, bytes.data());
+                    const auto stamp = format.col_timestamp(col);
+                    ASSERT_GT(stamp, previous);
+                    previous = stamp;
+                    const auto it = imu.find({id, format.col_measurement_id(col)});
+                    if (it == imu.end()) continue;
+                    ASSERT_EQ(stamp, it->second);
+                    ++matched;
+                }
+            }
+            EXPECT_EQ(previous, sweep.deadline.count());
+            packets.clear();
+        }
+        // First epoch loses one whole scan. The late IMU in the second
+        // misses two packets and part of a third, which must be discarded.
+        EXPECT_EQ(matched, epoch == 0 ? 3 * 64 : 4 * 64 - 24);
+        EXPECT_EQ(encoder.frameIdGaps(), 1u);
     }
 }
 
@@ -326,6 +408,7 @@ TEST(ImuPackets, ModernCadenceFollowsLidarRateAndRejectsNonDividingPeriods)
     const auto metadata = OusterMetadata::fromJson(modernJson(8, 8));
     OusterImuSampler at20(metadata, 50ms, 1);
     EXPECT_EQ(at20.samplePeriod(), 781'250ns);
+    EXPECT_THROW(at20.startEpoch(std::chrono::nanoseconds::max()), std::overflow_error);
     EXPECT_DOUBLE_EQ(at20.sampleRateHz(), 1280.0);
     // 1/7 s is not a whole number of nanoseconds per 64 samples.
     EXPECT_THROW(OusterImuSampler(metadata, std::chrono::nanoseconds(142'857'143), 1),
@@ -398,11 +481,14 @@ TEST(ImuPackets, RewindStartsNewPacketEpochInsteadOfThrowing)
         ASSERT_FALSE(after.packets.empty());
         EXPECT_EQ(after.packets.front().epoch, 1u);
         EXPECT_EQ(after.packets.front().packet_sequence, 0u);
-        EXPECT_EQ(after.packets.front().first_sample_timestamp_ns, 500'000'000u);
+        const auto first = metadata.legacyImuProfile()
+            ? 500ms : 500ms + sampler.samplePeriod();
+        EXPECT_EQ(after.packets.front().first_sample_timestamp_ns,
+                  static_cast<uint64_t>(first.count()));
 
         const SdkDecoder decoder(metadata);
         const auto packet = decoder.decode(after.packets.front());
-        expectVec3Near(packet.accel(), 0, k.proper_acceleration, "accel");
+        expectVec3Near(packet.accel(), 0, kinematicsAt(first).proper_acceleration, "accel");
     }
 }
 

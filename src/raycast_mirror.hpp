@@ -80,6 +80,7 @@ public:
     void postUpdate(const ::gz::sim::UpdateInfo & info,
                     const ::gz::sim::EntityComponentManager & ecm,
                     const ::gz::math::Pose3d & sensor_pose,
+                    const SimTimeGate::Result & sweep,
                     uint64_t epoch,
                     const RayProcessParams & process_params);
 
@@ -113,7 +114,6 @@ private:
     size_t visual_count_ = 0;        // rebuild trigger
     uint64_t visual_signature_ = 0;  // detects same-count entity replacement
     bool pending_rebuild_ = false;   // latched change trigger across physics ticks
-    SimTimeGate scan_gate_;
 
     // Sensor pose history (sim time, sensor→world pose), recorded every
     // PostUpdate tick; spans at least one scan period so per-column poses
