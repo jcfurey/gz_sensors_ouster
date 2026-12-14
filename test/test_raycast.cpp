@@ -626,6 +626,41 @@ TEST(Raycast, MinimumReportedRangeIncludesBeamOrigin)
     }
 }
 
+TEST(Raycast, OpaquePairsRejectMirrorsInEitherLayer)
+{
+    testutil::BackendEnvGuard env("cpu");
+    RayProcessor first(13), second(14);
+    const float box[] = {.5f, .5f, .5f};
+    const float angle[] = {0.f};
+    const auto sp = scanParams(1, 1);
+    RayProcessParams pp{};
+    pp.H = pp.W = 1;
+    pp.max_range = sp.max_range;
+    uint32_t range;
+    uint16_t signal, nir;
+    uint8_t refl;
+    rc::Scene diffuse;
+    diffuse.addInstance(rc::GeomType::kBox, box, .5f);
+    const auto wall = xformAt(diffuse, 0, 4.5f, 0, 0);
+    const rc::ScanLayer a{diffuse.view(), 1, &wall, 1, kIdentityR, kZeroT};
+    const auto cast = [&](const rc::ScanLayer & x, const rc::ScanLayer & y) {
+        first.castOpaquePairProcessed(second, x, y, angle, angle, sp,
+                                      &range, &signal, &refl, &nir, pp);
+    };
+    for (float spec : {rc::kRcMirrorMin - .001f, rc::kRcMirrorMin, 1.0f}) {
+        rc::Scene other;
+        other.addInstance(rc::GeomType::kBox, box, .5f, -1, spec);
+        const auto panel = xformAt(other, 0, 2.5f, 0, 0);
+        const rc::ScanLayer b{other.view(), 1, &panel, 1, kIdentityR, kZeroT};
+        if (spec < rc::kRcMirrorMin) {
+            EXPECT_NO_THROW(cast(a, b));
+        } else {
+            EXPECT_THROW(cast(a, b), std::invalid_argument);
+            EXPECT_THROW(cast(b, a), std::invalid_argument);
+        }
+    }
+}
+
 TEST(Raycast, GroupedOpaqueLayersKeepNearestMaterialAndIndependentGeometry)
 {
     // A rotating mount keeps every beam pointing along +X. A narrow

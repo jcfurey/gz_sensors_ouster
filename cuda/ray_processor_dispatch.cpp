@@ -205,6 +205,8 @@ void RayProcessor::castOpaquePairProcessed(
             const auto & inst = layer->scene.instances[i];
             if (inst.transmit > 0 || inst.response_offset >= 0)
                 throw std::invalid_argument("Opaque casts require non-transmissive scalar materials");
+            if (inst.spec >= rc::kRcMirrorMin)
+                throw std::invalid_argument("Mirrors require a single scene for reflected rays");
         }
     }
     backend_->castOpaquePairProcessed(*other.backend_, first, second,

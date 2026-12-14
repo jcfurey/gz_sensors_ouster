@@ -239,7 +239,8 @@ public:
     /// Cast two opaque, single-return layers with independent geometry
     /// caches. The nearer hit supplies all channels (first wins ties).
     /// Synthesize noise only once. CUDA keeps both raw scans on device.
-    /// Requires distinct processors and no media or transmissive surfaces.
+    /// Requires distinct processors and opaque scalar materials without
+    /// mirror bounces. Use a single scene for mirrors, maps or media.
     void castOpaquePairProcessed(
         RayProcessor & other,
         const rc::ScanLayer & first, const rc::ScanLayer & second,
