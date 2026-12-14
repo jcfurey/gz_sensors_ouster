@@ -506,7 +506,7 @@ rather than using a gz `<sensor type="gpu_lidar">`. The macro takes a
     The example URDFs derive `anchor_type:=camera` automatically when
     `ray_mode:=panels`; the example launches switch to `ouster_demo_panels.sdf`
     automatically. No separate `anchor_type` flag needed for the bundled examples.
-- An optional real **`<sensor type="imu">`** (name contains `imu`) when
+- An optional **`<sensor type="imu">`** when
   `enable_imu` is set. This requires `gz-sim-imu-system` in the world
   (the demo world loads it) — the plugin reads the IMU components that
   system populates.
@@ -839,6 +839,11 @@ targets produce weaker returns.
 | `object_motion_samples` | 16 | int | ≥ 1 | Raycast mode only. Moving objects (visuals of non-static models) are captured this many times per scan, once per group of columns at the middle of its acquisition times, so each column sees them as they were within T/(2N) of its timestamp, plus the physics step a capture waits for (3 ms + 1 ms at 10 Hz and a 1 kHz step), instead of at the scan trigger, up to a period after the scan's first column. 1 captures them once, mid-scan. Without `motion_distortion` the model carrying the sensor stays at the scan trigger, like the pose the sensor casts from. CPU and CUDA use each group’s own capture. Other backends use the CPU reference for grouped casts. Panels mode renders one snapshot. |
 | `edge_discon_threshold` | 0.15 | >= 0 | m | Depth-discontinuity suppression threshold (1ns echo delay convention). 0 = off. |
 
+The sensor rounds ranges to the product's 1, 3 or 8 mm grid in packet units.
+Both surface returns and false alarms must still fall in
+`[min_range, max_range)` after rounding. Rejected returns have four zero
+channels.
+
 ### Smoke, dust and fog obscuration (raycast mode)
 
 Beams are integrated through participating media: targets behind smoke dim by
@@ -898,7 +903,7 @@ world plugin.
 
 | Parameter | Default | Range | Description |
 |-----------|---------|-------|-------------|
-| `imu_name` | *(disabled)* | -- | Gazebo IMU sensor entity name. Set to `"auto"` to use the first IMU found. Omit to disable. A name that matches no sensor on the model is reported (see [Observability](#observability)). |
+| `imu_name` | *(disabled)* | -- | Name of a Gazebo IMU sensor on the plugin's top-level model. `"auto"` selects the first IMU on that model, regardless of its name. The plugin warns if several sensors match. Specify a unique local name on robots with multiple IMUs. Omit to disable. |
 | `imu_hz` | 100.0 | > 0 | IMU sample rate in Hz **only when the metadata's IMU profile has no packet layout** (then only `/imu` is published). Otherwise the IMU packet profile fixes the rate (see below) and a different `imu_hz` is ignored with a warning. The effective rate is exposed as the read-only `imu_hz` ROS parameter. |
 | `publish_imu_msg` | true | bool | Also publish `sensor_msgs/Imu` alongside Ouster IMU packets. |
 
@@ -914,11 +919,17 @@ published on `/imu`:
 | `LEGACY` (all shipped metadata) | 100 Hz, one sample per 48-byte packet | Acceleration in **g** and angular velocity in **deg/s** (the legacy sensor format; the SDK multiplies by 9.80665 and π/180). `sys_ts`, `accel_ts` and `gyro_ts` are the sample's sim time. |
 | `ACCEL32_GYRO32_NMEA` | fps × `imu_measurements_per_packet` × `imu_packets_per_frame` (e.g. 10 Hz × 8 × 8 = 640 Hz) | Packet header (type, frame ID, init ID, serial), `imu_measurements_per_packet` measurements each with its own timestamp, measurement ID and valid status, values in m/s² and rad/s, NMEA timestamp of the first sample, and CRC. Requires `imu_data_format` in the metadata; the frame period (1/`lidar_hz`) must divide evenly into the per-frame sample count. |
 
-Samples are taken on exact sim-time deadlines of that cadence (interpolated
-between physics steps), then the noise model below is applied and the noisy
-sample is both packed and published on `/imu`. A world reset (sim time moving
-backwards) starts a new IMU packet epoch, and a sim-time jump skips the
-missed deadlines rather than synthesising them. If the metadata has no usable
+Modern IMU samples share the lidar's sweep origin and frame ID. Each sample
+uses the timestamp and measurement ID of the last column in its group. For
+512 columns and 64 samples per sweep, these IDs are 7, 15, …, 511. The first
+sample is one sample period after the origin. Legacy sampling begins with the
+first available IMU state.
+
+The plugin interpolates between physics steps at each sample deadline, then
+applies the noise model once for both native packets and `/imu`. A rewind
+starts a new epoch. When the IMU starts late or a time jump skips deadlines,
+the encoder discards incomplete packets and resumes at the next packet
+boundary on the same grid. If the metadata has no usable
 IMU packet layout the plugin logs an error at startup and publishes only
 `/imu` at `imu_hz`. `imu_packets` and `imu` keep at least one lidar frame of
 output in their publisher history (`KEEP_LAST` depth ≥ packets / samples per
@@ -1051,23 +1062,35 @@ colcon test-result --verbose --test-result-base build/gz_sensors_ouster
 | `test_metadata_parsing` | Loads each shipped `config/metadata/*.json` via the Ouster SDK |
 | `test_parameter_validation` | Clamping/validation rules for SDF + ROS-param inputs |
 | `test_imu_noise` | IMU white-noise variance vs. density²/dt, bias drift growth, RNG-draw gating, determinism under fixed seed |
-| `test_imu_packets` | The plugin's IMU path without Gazebo (deadlines, interpolation, noise, native packets) decoded by the Ouster SDK for `LEGACY` and `ACCEL32_GYRO32_NMEA`: SI inputs come back from `ImuPacket::accel()`/`gyro()` with matching timestamps/status/measurement IDs/CRC; legacy wire units are g and deg/s; noisy samples are packed unchanged; rewind, time-jump and non-finite input handling |
+| `test_imu_packets` | SDK decoding of both IMU profiles, SI and wire units, noise, CRC, interpolation, recovery after non-finite inputs and matching lidar column timestamps across missed scans, late startup and rewinds |
+| `test_optical_conformance` | Production backends against the scalar model, including all three product range grids and false alarms at range limits |
 | `test_lidar_rate` | `lidar_hz` resolution: metadata frame rate (`data_format.fps` / `lidar_mode`) as default, explicit SDF override flagged on mismatch, invalid values falling back to the metadata |
 | `test_shared_*` | `ouster_sim_core` contract suites (revolution assembler, optical channel model, packet pacing, product profiles, packet round trip incl. column windows, IMU packet pipeline) built against this package's SDK provider. Configure with `-DOUSTER_SIM_CORE_SDK_TEST_DATA_DIR=<ouster-sdk>/tests` to also build `test_shared_real_capture_conformance` (encoder vs. physical-sensor pcaps) |
 | `test_dispatch` | Backend selection: `GZ_OUSTER_BACKEND` override, auto fallback to CPU, `backendName()`/`usesCpuFallback()`, and `processRaw()` end-to-end through the `RayProcessor` wrapper |
 | `test_raycast` | Full raycast mode: sphere/box/cylinder/plane/mesh intersectors, BVH vs brute-force equivalence, beam-origin parallax, response-map UV/RGBA semantics, retro of nearest hit, near-clip behaviour, zero-error uniform shell, and fused-vs-two-stage backend equivalence |
 | `test_frame_exchange` | Lock-bounded newest-frame handoff, typed channel integrity, acquisition metadata, drop accounting, and cross-thread stress |
+| `test_raycast_mirror` | Moving objects, sensor pose interpolation on uneven steps, rewinds, submesh selection, scaling and centering |
 | `test_scan_timing` / `test_sim_time_scheduler` / `test_packet_pacing` | Rolling-shutter column timestamps, exact IMU deadlines, non-divisible physics cadence, rewind handling, bounded catch-up, and RTF-aware packet pacing |
-| `test_lifecycle` | Plugin construct + destruct without ever calling `Configure` (catches member-init regressions; build-time vtable check against the vendored gz-sim) |
+| `test_lifecycle` | Unconfigured plugin destruction, immediate shutdown of a running ROS interface, and selection of actual IMUs on the owning model |
 
-These tests run on the **CPU backend** — they exercise the shared math
-(`ray_processor_math.hpp`), the class lifecycle, and the dispatcher's
-backend selection, but not the GPU kernels themselves. The GPU kernels
+The suite runs on CPU. The optical conformance tests also run on each
+available GPU backend and report unavailable ones as skipped. The GPU kernels
 are **compile-checked** on every PR by the `cuda-smoke`, `hip-smoke` and
 `sycl-smoke` CI jobs, but are **not run on a device** in CI (no GPU
 runners) — on-device verification must be done on real CUDA/ROCm/oneAPI
 hardware. The shared-math refactor means the CPU tests now cover the same
 arithmetic the GPU kernels execute, even though the kernels run elsewhere.
+
+To check the installed headers and libraries independently, run the small
+consumer in a shell with the built workspace sourced. From this package's
+source directory, use a fresh build directory outside the source tree.
+
+```bash
+consumer_build=$(mktemp -d)
+cmake -S test/installed_consumer -B "$consumer_build"
+cmake --build "$consumer_build"
+"$consumer_build/ouster_consumer"
+```
 
 ## Observability
 
@@ -1153,8 +1176,12 @@ delays the same overload.
 
 Acquisition time and delivery time are intentionally separate:
 
-- Gazebo `info.simTime` schedules LiDAR/IMU captures and stamps native images,
-  IMU messages, scan ends, and every packet column.
+- The first unpaused simulation tick starts a sweep. Both ray modes wait
+  one full period before the first scan, including after a rewind. A sweep
+  ending at `E` covers `(E − T, E]` for period `T`. The simulation thread
+  uses that scheduled end for the native images and column timestamps,
+  even when physics or rendering runs late. A missed sweep leaves a gap
+  in frame IDs so later scans stay aligned with the IMU.
 - A monotonic wall clock only spreads an already-stamped packet batch. Its
   drain span follows the observed producer interval, so live simulation at a
   non-1× real-time factor does not burst each scan at once.
@@ -1260,6 +1287,16 @@ factor (see [docs/MODEL_REFERENCES.md](docs/MODEL_REFERENCES.md)) — which
 skips the panel resample kernel. The ray origins sit on the beam-origin circle
 and the reported range follows the Ouster XYZ-LUT convention, so consumers
 reconstruct the true hit points exactly.
+
+The scene mirror honors SDF `<submesh>` names. With `<center>true</center>`
+it moves the selected submesh's bounding-box center to the local origin
+before applying scale. A missing submesh produces a warning and skips the
+visual. Different selections can share one mesh file.
+
+For C++ callers, `castOpaquePairProcessed` accepts two opaque layers with
+scalar materials and no mirror reflections. For a mirror with specularity
+at or above `rc::kRcMirrorMin`, put the geometry in one scene and use
+`castScanProcessed` so the reflected ray can reach every object.
 
 ## License
 
