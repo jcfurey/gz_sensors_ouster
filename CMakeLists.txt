@@ -515,28 +515,19 @@ if(BUILD_TESTING)
   ament_add_pytest_test(test_display_hardening test/test_display_hardening.py)
 endif()
 
-# The public headers quote-include a few backend headers that live in cuda/
-# (imu_noise.hpp, panel_layout.hpp, raycast_scene.hpp + their deps). At build
-# time those resolve via the backend library's include dirs; in the install
-# tree they must sit NEXT to the public headers so the quoted includes
-# (same-directory lookup) keep resolving for downstream consumers of the
-# installed gz_gpu_ouster_lidar_system.hpp.
-#
-# ament_auto_package installs include/gz_gpu_ouster_lidar/ to
-# <prefix>/include/gz_gpu_ouster_lidar/, so these backend headers must go to the
-# SAME directory — not include/${PROJECT_NAME}/... , which is a *different*
-# folder (<prefix>/include/gz_sensors_ouster/gz_gpu_ouster_lidar/) where the
-# quoted same-directory include would not find them.
+# Keep all public headers under the same scoped root exported by ament.
+# The raycasting headers also resolve sibling headers with quoted includes.
 install(FILES
   cuda/imu_noise.hpp
   cuda/panel_layout.hpp
   cuda/raycast_scene.hpp
   cuda/raycast_math.hpp
   cuda/ray_processor_math.hpp
-  DESTINATION include/gz_gpu_ouster_lidar
+  DESTINATION include/${PROJECT_NAME}/gz_gpu_ouster_lidar
 )
 
-install(DIRECTORY "${OUSTER_SIM_CORE_SOURCE_DIR}/include/" DESTINATION include)
+install(DIRECTORY "${OUSTER_SIM_CORE_SOURCE_DIR}/include/"
+  DESTINATION include/${PROJECT_NAME})
 
 install(FILES
   src/lidar_common.hpp
@@ -563,4 +554,4 @@ ament_environment_hooks(
 # Installs the plugin library + include/ headers, exports the ament package,
 # and installs the runtime config (metadata JSONs + example SDF) to
 # share/${PROJECT_NAME}/config.
-ament_auto_package(INSTALL_TO_SHARE config)
+ament_auto_package(USE_SCOPED_HEADER_INSTALL_DIR INSTALL_TO_SHARE config)
